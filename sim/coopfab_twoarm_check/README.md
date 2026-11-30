@@ -39,7 +39,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
 
 The image sets `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, so DDS stays on loopback. Loopback still works with `--network none`.
 
-If discovery fails under `--network none`, keep that network mode and add `-e ROS_LOCALHOST_ONLY=1` to the `docker run` line. Do not switch the test onto the host network for this check.
+If DDS discovery fails under `--network none`, rerun the same `docker run` without that flag. `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` stays set.
 
 `colcon` runs in `/ws`. The bag is `artifacts/bag_<timestamp>/` inside the repo (`COOPFAB_ROOT`, default `/ws/src/coopfab`). `artifacts/` is gitignored. Colcon logs are copied to `artifacts/logs/`.
 

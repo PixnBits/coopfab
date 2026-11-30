@@ -31,6 +31,7 @@ import unittest
 
 import pytest
 import rclpy
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
 from geometry_msgs.msg import Pose, PoseStamped
@@ -79,6 +80,53 @@ JOINT_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=10,
 )
+
+REQUIRED_BAG_TOPICS = ("/joint_states", "/monitored_planning_scene", "/coopfab/watchdog")
+
+
+def _topic_message_counts(metadata_text):
+    """Parse per-topic counts from rosbag2 metadata.
+
+    Only entries under ``topics_with_message_count`` are used. The first
+    top-level ``message_count`` is the bag total: it can be > 0 while a
+    required topic recorded nothing.
+    """
+    loaded = yaml.safe_load(metadata_text)
+    if not isinstance(loaded, dict):
+        return {}
+    info = loaded.get("rosbag2_bagfile_information", loaded)
+    if not isinstance(info, dict):
+        return {}
+    entries = info.get("topics_with_message_count")
+    if not isinstance(entries, list):
+        return {}
+    counts = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        meta = entry.get("topic_metadata")
+        if not isinstance(meta, dict):
+            continue
+        name = meta.get("name")
+        if not isinstance(name, str):
+            continue
+        counts[name] = int(entry.get("message_count") or 0)
+    return counts
+
+
+def _emit_check_c_path(kind, error_code, waypoints):
+    """Log the accepted Check C path into the colcon/pytest output.
+
+    ``pytest -s`` (setup.cfg) leaves stdout uncaptured, so a passing test
+    still shows this line under ``colcon test --event-handlers console_direct+``.
+    The same line is written to artifacts/logs/check_c_path.log.
+    """
+    line = f"Check C path: {kind} (error_code={int(error_code)}, waypoints={int(waypoints)})"
+    print(line, flush=True)
+    log_dir = os.path.join(ARTIFACTS, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    with open(os.path.join(log_dir, "check_c_path.log"), "w", encoding="utf-8") as handle:
+        handle.write(line + "\n")
 
 
 def _side_of(name):
@@ -298,10 +346,12 @@ class TestTwoArmChecks(unittest.TestCase):
 
         # joint_states is best_effort so a best-effort publisher still matches.
         # A best-effort subscription also connects to a reliable publisher.
+        # monitored_planning_scene matches MoveIt's publisher: reliable + volatile.
+        # transient_local makes rosbag2 drop that publisher and record 0 messages.
         qos_lines = ["/joint_states:"]
         qos_lines += _qos_block("best_effort", "volatile", 100)
         qos_lines.append("/monitored_planning_scene:")
-        qos_lines += _qos_block("reliable", "transient_local", 10)
+        qos_lines += _qos_block("reliable", "volatile", 10)
         qos_lines.append("/coopfab/watchdog:")
         qos_lines += _qos_block("reliable", "volatile", 50)
         qos_lines.append("")
@@ -760,6 +810,11 @@ class TestTwoArmChecks(unittest.TestCase):
                         delta=0.05,
                         msg=f"plan did not reach the near-band goal on {name}",
                     )
+            # Waypoints above were re-checked collision-free. A colliding plan
+            # already failed those asserts and is not an accepted path.
+            _emit_check_c_path("collision-free plan", code, len(points))
+        else:
+            _emit_check_c_path("planning failure", code, len(points))
 
     def _check_d_watchdog(self):
         self._spin_until(
@@ -823,17 +878,18 @@ class TestTwoArmChecks(unittest.TestCase):
         self.assertGreater(os.path.getsize(mcap_path), 0, f"mcap is empty: {mcap_path}")
         with open(metadata, encoding="utf-8") as metadata_file:
             metadata_text = metadata_file.read()
-        self.assertIn("message_count:", metadata_text, "metadata has no message_count")
-        total = None
-        for line in metadata_text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("message_count:"):
-                total = int(stripped.split(":", 1)[1].strip())
-                break
-        self.assertIsNotNone(total, "could not parse message_count")
-        self.assertGreater(total, 0, "rosbag2 message_count is 0")
-        for topic in ("/joint_states", "/monitored_planning_scene", "/coopfab/watchdog"):
+        self.assertIn(
+            "topics_with_message_count:",
+            metadata_text,
+            "metadata has no topics_with_message_count",
+        )
+        # Do not use the first message_count. That is the bag total, so a
+        # required topic with count 0 would still pass.
+        counts = _topic_message_counts(metadata_text)
+        for topic in REQUIRED_BAG_TOPICS:
             self.assertIn(topic, metadata_text, f"{topic} was not recorded")
+            self.assertIn(topic, counts, f"{topic} missing from topics_with_message_count")
+            self.assertGreater(counts[topic], 0, f"{topic} message_count is {counts[topic]}")
 
         status = self._git_status()
         self.assertEqual(
