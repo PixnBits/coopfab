@@ -34,6 +34,18 @@ if [[ "${build_rc}" -ne 0 ]]; then
     exit "${build_rc}"
 fi
 
+# Overlay the just-built workspace so tests can find coopfab_twoarm_check.
+if [[ ! -f /ws/install/setup.bash ]]; then
+    echo "missing /ws/install/setup.bash after colcon build" >&2
+    exit 1
+fi
+set +u
+source /ws/install/setup.bash
+set -u
+# Isolated install: the ament index lives under the package prefix, not /ws/install.
+export AMENT_PREFIX_PATH="/ws/install/coopfab_twoarm_check${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}"
+echo "AMENT_PREFIX_PATH=${AMENT_PREFIX_PATH}"
+
 # A git worktree's .git file points at a gitdir that is not mounted.
 # `git init <dir>` would put the git dir in <dir>/.git, so GIT_DIR must be
 # a bare repo. Check E then sees this tree's .gitignore. Do not rewrite

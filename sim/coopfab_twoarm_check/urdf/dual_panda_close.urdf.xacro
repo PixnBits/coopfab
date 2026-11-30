@@ -17,6 +17,10 @@
     x in [0.25, 0.50]
     y in [-0.10, 0.10]
     z in [0.18, 0.58]
+
+  panda_hand.ros2_control.xacro in this directory is a redirect. The stock
+  macro includes that name with a relative path, which xacro resolves
+  against this file.
 -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="panda">
   <xacro:arg name="left_initial_positions_file"

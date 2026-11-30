@@ -24,6 +24,12 @@ def generate_launch_description():
     panda_share = get_package_share_directory("dual_arm_panda_moveit_config")
     ros2_controllers_path = os.path.join(panda_share, "config", "ros2_controllers.yaml")
 
+    # The builder warns that it cannot infer config/dual_arm_panda.urdf and
+    # config/dual_arm_panda.srdf. Those defaults are not loaded. file_path
+    # below selects this package's close-base xacro and the stock
+    # config/panda.srdf. OMPL comes from the stock config/ompl_planning.yaml.
+    # moveit_controllers.yaml is passed here; ros2_controllers.yaml is passed
+    # to the controller manager below. Both are stock dual_arm_panda files.
     moveit_config = (
         MoveItConfigsBuilder("dual_arm_panda")
         .robot_description(file_path=description_xacro)
