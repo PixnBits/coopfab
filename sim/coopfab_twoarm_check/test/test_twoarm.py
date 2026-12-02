@@ -1,22 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launch test for the headless dual-Panda shared-band check.
+"""Launch test for the headless dual SO-101 shared-band check.
 
-Base poses (see urdf/dual_panda_close.urdf.xacro), world frame, metres:
-  left_panda_link0   xyz="0 -0.35 0"
-  right_panda_link0  xyz="0  0.35 0"
-  separation         0.70 m along Y
+Base poses (see urdf/so101_dual_close.urdf.xacro), world frame, metres:
+  left_base_link   xyz="0 -0.15 0"
+  right_base_link  xyz="0  0.15 0"
+  separation       0.30 m along Y
 
-Shared band, world frame, metres. Both flanges can reach it (about 0.64 m
-from each base; a Panda reaches about 0.855 m):
-  x in [0.25, 0.50], y in [-0.10, 0.10], z in [0.18, 0.58]
+Shared band, world frame, metres. Both gripper tips can reach it (about
+0.33 m from each base; an SO-101 reaches about 0.39 m outstretched):
+  x in [0.16, 0.26], y in [-0.04, 0.04], z in [0.16, 0.26]
 
 The part box stands in for a printed part and sits in that band at
-(0.46, 0, 0.22) m, size 0.04 x 0.04 x 0.06 m.
+(0.245, 0.03, 0.245) m, size 0.02 x 0.02 x 0.02 m.
 
 Joint values are not assumed. The test samples joint space, checks forward
 kinematics, and keeps a state only when /check_state_validity agrees.
-left_panda_link8 has no collision mesh; arm-arm contact is on the hands
-and the other arm links. The SRDF ready state is only a seed.
+The tip link is gripper_frame_link. Arm-arm contact is whatever left and
+right collision links the checker reports. The SRDF ready state (zeros)
+is only a seed.
+
+Each arm has its own joint_state_broadcaster. A single /joint_states
+message carries one arm, so check A unions names seen on the topic.
 
 Bringup waits up to 180 s. MoveIt and ros2_control can take tens of seconds.
 """
@@ -62,18 +66,33 @@ REPO = os.environ.get("COOPFAB_ROOT", "/ws/src/coopfab")
 ARTIFACTS = os.path.join(REPO, "artifacts")
 
 # Shared band. Kept in sync with the xacro comment and the package README.
-BAND_X = (0.25, 0.50)
-BAND_Y = (-0.10, 0.10)
-BAND_Z = (0.18, 0.58)
-PART_POSITION = (0.46, 0.0, 0.22)
-PART_SIZE = (0.04, 0.04, 0.06)
+BAND_X = (0.16, 0.26)
+BAND_Y = (-0.04, 0.04)
+BAND_Z = (0.16, 0.26)
+PART_POSITION = (0.245, 0.03, 0.245)
+PART_SIZE = (0.02, 0.02, 0.02)
 
-# Stock SRDF group state "ready". Used as a seed, then checked at runtime.
-READY = {1: 0.0, 2: -0.785, 3: 0.0, 4: -2.356, 5: 0.0, 6: 1.571, 7: 0.785}
-ARM_JOINTS = [f"{side}_panda_joint{i}" for side in ("left", "right") for i in range(1, 8)]
-CONTROLLERS = ("joint_state_broadcaster", "left_arm_controller", "right_arm_controller")
+# SRDF group state "ready" (all zeros). Used as a seed, then checked at runtime.
+ARM_JOINT_SUFFIXES = (
+    "shoulder_pan_joint",
+    "shoulder_lift_joint",
+    "elbow_flex_joint",
+    "wrist_flex_joint",
+    "wrist_roll_joint",
+)
+READY = (0.0, 0.0, 0.0, 0.0, 0.0)
+ARM_JOINTS = [f"{side}_{suffix}" for side in ("left", "right") for suffix in ARM_JOINT_SUFFIXES]
+JOINT_STATE_BROADCASTERS = ("left_joint_state_broadcaster", "right_joint_state_broadcaster")
+CONTROLLERS = JOINT_STATE_BROADCASTERS + (
+    "left_joint_trajectory_controller",
+    "right_joint_trajectory_controller",
+    "left_gripper_controller",
+    "right_gripper_controller",
+)
 BRINGUP_TIMEOUT_S = 180.0
 NEAR_BAND_M = 0.08
+# Names from both broadcasters must have arrived this recently to count.
+JOINT_FRESH_S = 2.0
 
 JOINT_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -164,23 +183,35 @@ def _dist_to_band(point):
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 
 
+def _tip(side):
+    return f"{side}_gripper_frame_link"
+
+
 def _arm_joint_map(side, values):
-    return {f"{side}_panda_joint{i}": float(values[i - 1]) for i in range(1, 8)}
+    return {f"{side}_{suffix}": float(values[index]) for index, suffix in enumerate(ARM_JOINT_SUFFIXES)}
 
 
 def _ready_arm(side):
-    return {f"{side}_panda_joint{i}": float(READY[i]) for i in range(1, 8)}
+    return _arm_joint_map(side, READY)
 
 
 def _samples_for(side):
-    """Joint-space candidates. Acceptance is by FK and collision checks, not by these numbers."""
+    """Joint-space candidates. Acceptance is by FK and collision checks, not by these numbers.
+
+    Pan toward the midline reaches the shared band. The opposite pan, and the
+    zero seed, leave the tip more than 0.15 m outside it. Values were checked
+    with forward kinematics of the pinned so_arm101 macro.
+    """
     if side == "left":
-        joint1 = (-1.2, 0.0, 0.9, 1.3)
+        pans = (-0.8, 0.0, 1.4)
     else:
-        joint1 = (1.2, 0.0, -0.9, -1.3)
+        pans = (0.8, 0.0, -1.4)
+    lifts = (-1.4, -1.0, -0.6, 1.2)
+    elbows = (-1.2, 0.14, 0.91, 1.3)
+    wrists = (0.0, 0.87, 1.3)
     samples = []
-    for j1, j2, j4, j6 in itertools.product(joint1, (-0.2, -0.6, -1.0), (-1.2, -1.8, -2.3), (1.2, 1.7, 2.2)):
-        samples.append(_arm_joint_map(side, (j1, j2, 0.0, j4, 0.0, j6, READY[7])))
+    for pan, lift, elbow, wrist in itertools.product(pans, lifts, elbows, wrists):
+        samples.append(_arm_joint_map(side, (pan, lift, elbow, wrist, 0.0)))
     samples.append(_ready_arm(side))
     return samples
 
@@ -215,6 +246,7 @@ class TestTwoArmChecks(unittest.TestCase):
     def setUp(self):
         self.node = type(self).node
         self._joint_msg = None
+        self._seen_joints = {}
         self._watchdog = []
         self._bag = None
         self._bag_log = None
@@ -236,6 +268,9 @@ class TestTwoArmChecks(unittest.TestCase):
 
     def _on_joints(self, msg):
         self._joint_msg = msg
+        now = time.monotonic()
+        for name in msg.name:
+            self._seen_joints[name] = now
 
     def _on_watchdog(self, msg):
         self._watchdog.append((time.monotonic(), msg.data))
@@ -268,7 +303,7 @@ class TestTwoArmChecks(unittest.TestCase):
     def _fk_points(self, joints):
         request = GetPositionFK.Request()
         request.header.frame_id = "world"
-        request.fk_link_names = ["left_panda_link8", "right_panda_link8"]
+        request.fk_link_names = [_tip("left"), _tip("right")]
         request.robot_state = self._state_msg(joints)
         response = self._call(self._fk, request, 30.0)
         self.assertEqual(
@@ -426,7 +461,7 @@ class TestTwoArmChecks(unittest.TestCase):
         self._spin_until(
             _controllers_active,
             BRINGUP_TIMEOUT_S,
-            "joint_state_broadcaster, left_arm_controller, and right_arm_controller did not all become active",
+            "the six SO-101 controllers did not all become active",
         )
         listed = self._call(self._list_controllers, ListControllers.Request(), 30.0)
         states = {controller.name: controller.state for controller in listed.controller}
@@ -438,11 +473,19 @@ class TestTwoArmChecks(unittest.TestCase):
         for component in hardware.component:
             interface_names = [item.name for item in component.command_interfaces]
             interface_names += [item.name for item in component.state_interfaces]
-            for joint in ("left_panda_joint1", "right_panda_joint1"):
+            for joint in ("left_shoulder_pan_joint", "right_shoulder_pan_joint"):
                 if any(joint in interface_name for interface_name in interface_names):
                     plugins[joint] = component.plugin_name
-        self.assertIn("left_panda_joint1", plugins, f"no hardware component owns left_panda_joint1: {hardware.component}")
-        self.assertIn("right_panda_joint1", plugins, f"no hardware component owns right_panda_joint1: {hardware.component}")
+        self.assertIn(
+            "left_shoulder_pan_joint",
+            plugins,
+            f"no hardware component owns left_shoulder_pan_joint: {hardware.component}",
+        )
+        self.assertIn(
+            "right_shoulder_pan_joint",
+            plugins,
+            f"no hardware component owns right_shoulder_pan_joint: {hardware.component}",
+        )
         for joint, plugin in plugins.items():
             self.assertIn(
                 "mock_components/GenericSystem",
@@ -451,15 +494,17 @@ class TestTwoArmChecks(unittest.TestCase):
             )
 
         def _joints_ready():
-            msg = self._joint_msg
-            if msg is None:
-                return False
-            return all(name in msg.name for name in ARM_JOINTS)
+            # Two broadcasters share /joint_states. Each message names one arm.
+            now = time.monotonic()
+            fresh = {name for name, stamp in self._seen_joints.items() if now - stamp <= JOINT_FRESH_S}
+            return all(name in fresh for name in ARM_JOINTS)
 
         self._spin_until(
             _joints_ready,
             30.0,
-            f"/joint_states missing panda joints, last message names={None if self._joint_msg is None else list(self._joint_msg.name)}",
+            "/joint_states missing SO-101 joints, "
+            f"seen={sorted(self._seen_joints)} "
+            f"last={None if self._joint_msg is None else list(self._joint_msg.name)}",
         )
 
     def _classify(self, samples, other_ready):
@@ -472,7 +517,7 @@ class TestTwoArmChecks(unittest.TestCase):
             else:
                 joints = self._merge(other_ready or other, sample)
             points, orientations = self._fk_points(joints)
-            link = f"{side}_panda_link8"
+            link = _tip(side)
             classified.append(
                 {
                     "joints": sample,
@@ -486,8 +531,8 @@ class TestTwoArmChecks(unittest.TestCase):
 
     def _ik_arm(self, side, position, orientation, seed):
         request = GetPositionIK.Request()
-        request.ik_request.group_name = f"{side}_panda_arm"
-        request.ik_request.ik_link_name = f"{side}_panda_link8"
+        request.ik_request.group_name = f"{side}_arm"
+        request.ik_request.ik_link_name = _tip(side)
         request.ik_request.avoid_collisions = False
         request.ik_request.timeout.sec = 1
         request.ik_request.pose_stamped = PoseStamped()
@@ -501,11 +546,11 @@ class TestTwoArmChecks(unittest.TestCase):
         if response.error_code.val != 1:
             return None
         solved = {}
-        prefix = f"{side}_panda_joint"
+        wanted = {f"{side}_{suffix}" for suffix in ARM_JOINT_SUFFIXES}
         for name, position_value in zip(response.solution.joint_state.name, response.solution.joint_state.position):
-            if name.startswith(prefix):
+            if name in wanted:
                 solved[name] = float(position_value)
-        if len(solved) != 7:
+        if len(solved) != len(wanted):
             return None
         return solved
 
@@ -525,12 +570,14 @@ class TestTwoArmChecks(unittest.TestCase):
         xacro_path = os.path.join(
             get_package_share_directory("coopfab_twoarm_check"),
             "urdf",
-            "dual_panda_close.urdf.xacro",
+            "so101_dual_close.urdf.xacro",
         )
         with open(xacro_path, encoding="utf-8") as xacro_file:
             xacro_text = xacro_file.read()
-        self.assertIn('xyz="0 -0.35 0"', xacro_text, "left base is not at the documented close pose")
-        self.assertIn('xyz="0 0.35 0"', xacro_text, "right base is not at the documented close pose")
+        self.assertIn('prefix="left_"', xacro_text, "left arm prefix is missing")
+        self.assertIn('prefix="right_"', xacro_text, "right arm prefix is missing")
+        self.assertIn('y="-0.15"', xacro_text, "left base is not at the documented close pose")
+        self.assertIn('y="0.15"', xacro_text, "right base is not at the documented close pose")
 
         primitive = SolidPrimitive()
         primitive.type = SolidPrimitive.BOX
@@ -564,7 +611,7 @@ class TestTwoArmChecks(unittest.TestCase):
             colliding = self._ik_overlap(left_in, right_in, left_samples, right_samples)
         self.assertIsNotNone(
             colliding,
-            "Could not obtain a state with both flanges in the shared band and a left/right "
+            "Could not obtain a state with both gripper tips in the shared band and a left/right "
             f"contact. In-band samples: left={len(left_in)} right={len(right_in)}. "
             "FK did not put both end-effectors on top of each other, or "
             "/check_state_validity did not report an arm-arm contact.",
@@ -577,7 +624,7 @@ class TestTwoArmChecks(unittest.TestCase):
             "shared-band state is invalid but contacts do not show a left arm link against a "
             f"right arm link: {[(c.contact_body_1, c.contact_body_2) for c in colliding_response.contacts]}",
         )
-        for link in ("left_panda_link8", "right_panda_link8"):
+        for link in ("left_gripper_frame_link", "right_gripper_frame_link"):
             self.assertTrue(
                 _in_band(colliding["points"][link]),
                 f"{link} at {colliding['points'][link]} is outside the shared band",
@@ -595,7 +642,7 @@ class TestTwoArmChecks(unittest.TestCase):
             f"separated state still has arm-arm contacts: {separated['response'].contacts}",
         )
         self.assertFalse(self._touches_part(separated["response"]), "separated state intersects the part")
-        for link in ("left_panda_link8", "right_panda_link8"):
+        for link in ("left_gripper_frame_link", "right_gripper_frame_link"):
             self.assertGreater(
                 _dist_to_band(separated["points"][link]),
                 0.0,
@@ -605,7 +652,7 @@ class TestTwoArmChecks(unittest.TestCase):
         parked = self._find_parked(right_in, left_out)
         self.assertIsNotNone(
             parked,
-            "Could not park the right flange in the shared band while the left arm stays "
+            "Could not park the right gripper tip in the shared band while the left arm stays "
             "outside it in a valid state.",
         )
         goal_left = self._find_goal_left(left_samples, parked)
@@ -639,7 +686,7 @@ class TestTwoArmChecks(unittest.TestCase):
             )[1:]
             midpoint = tuple((a + b) / 2.0 for a, b in zip(closest_left["point"], closest_right["point"]))
             seeds.append((midpoint, closest_left, closest_right))
-        centre = (0.36, 0.0, 0.40)
+        centre = (0.21, 0.0, 0.21)
         left_seed = left_in[0] if left_in else left_samples[0]
         right_seed = right_in[0] if right_in else right_samples[0]
         seeds.append((centre, left_seed, right_seed))
@@ -661,7 +708,7 @@ class TestTwoArmChecks(unittest.TestCase):
                     continue
                 joints = self._merge(left_solved, right_solved)
                 points, _orientations = self._fk_points(joints)
-                if not (_in_band(points["left_panda_link8"]) and _in_band(points["right_panda_link8"])):
+                if not (_in_band(points["left_gripper_frame_link"]) and _in_band(points["right_gripper_frame_link"])):
                     continue
                 response = self._validity(joints)
                 if self._cross_contacts(response):
@@ -689,7 +736,7 @@ class TestTwoArmChecks(unittest.TestCase):
             response = self._validity(joints)
             if response.valid and not self._cross_contacts(response) and not self._touches_part(response):
                 points, _orientations = self._fk_points(joints)
-                if _dist_to_band(points["left_panda_link8"]) > 0.0 and _dist_to_band(points["right_panda_link8"]) > 0.0:
+                if _dist_to_band(points["left_gripper_frame_link"]) > 0.0 and _dist_to_band(points["right_gripper_frame_link"]) > 0.0:
                     return {"joints": joints, "response": response, "points": points, "left": left, "right": right}
         return None
 
@@ -714,7 +761,7 @@ class TestTwoArmChecks(unittest.TestCase):
             if not response.valid or self._touches_part(response) or self._cross_contacts(response):
                 continue
             points, _orientations = self._fk_points(joints)
-            if _in_band(points["right_panda_link8"]) and not _in_band(points["left_panda_link8"]):
+            if _in_band(points["right_gripper_frame_link"]) and not _in_band(points["left_gripper_frame_link"]):
                 return {"joints": joints, "response": response, "points": points, "left": left, "right": right}
         return None
 
@@ -726,11 +773,11 @@ class TestTwoArmChecks(unittest.TestCase):
         for item in near:
             joints = self._merge(item["joints"], parked["right"]["joints"])
             points, _orientations = self._fk_points(joints)
-            if _dist_to_band(points["left_panda_link8"]) > NEAR_BAND_M:
+            if _dist_to_band(points["left_gripper_frame_link"]) > NEAR_BAND_M:
                 continue
-            if not _in_band(points["right_panda_link8"]):
+            if not _in_band(points["right_gripper_frame_link"]):
                 continue
-            candidate = {"joints": item["joints"], "point": points["left_panda_link8"]}
+            candidate = {"joints": item["joints"], "point": points["left_gripper_frame_link"]}
             if fallback is None:
                 fallback = candidate
             response = self._validity(joints)
@@ -742,7 +789,7 @@ class TestTwoArmChecks(unittest.TestCase):
         request = GetMotionPlan.Request()
         motion = request.motion_plan_request
         motion.pipeline_id = "ompl"
-        motion.group_name = "left_panda_arm"
+        motion.group_name = "left_arm"
         motion.num_planning_attempts = 2
         motion.allowed_planning_time = 5.0
         motion.max_velocity_scaling_factor = 0.5
@@ -763,10 +810,10 @@ class TestTwoArmChecks(unittest.TestCase):
         )
         start_points, _orientations = self._fk_points(start)
         self.assertTrue(
-            _in_band(start_points["right_panda_link8"]),
-            f"right flange {start_points['right_panda_link8']} is not parked in the shared band",
+            _in_band(start_points["right_gripper_frame_link"]),
+            f"right gripper tip {start_points['right_gripper_frame_link']} is not parked in the shared band",
         )
-        self.assertGreater(_dist_to_band(start_points["left_panda_link8"]), 0.0)
+        self.assertGreater(_dist_to_band(start_points["left_gripper_frame_link"]), 0.0)
         self.assertLessEqual(
             _dist_to_band(goal_left["point"]),
             NEAR_BAND_M,
@@ -797,7 +844,7 @@ class TestTwoArmChecks(unittest.TestCase):
             validity = self._validity(joints)
             self.assertTrue(
                 validity.valid,
-                "returned left_panda_arm plan collides at "
+                "returned left_arm plan collides at "
                 f"waypoint {index}: {[(c.contact_body_1, c.contact_body_2) for c in validity.contacts]}",
             )
         if code == 1 and points:
@@ -823,10 +870,10 @@ class TestTwoArmChecks(unittest.TestCase):
             f"watchdog did not report OK before the fault: {self._watchdog[-5:]}",
         )
         switched = self._switch_controllers(
-            deactivate=["joint_state_broadcaster"],
+            deactivate=list(JOINT_STATE_BROADCASTERS),
             activate=[],
         )
-        self.assertTrue(switched.ok, f"failed to deactivate joint_state_broadcaster: {switched.message}")
+        self.assertTrue(switched.ok, f"failed to deactivate joint state broadcasters: {switched.message}")
         self._watchdog.clear()
         started = time.monotonic()
         deadline = started + 1.0
@@ -840,15 +887,15 @@ class TestTwoArmChecks(unittest.TestCase):
                 break
         self.assertTrue(
             _saw_stale(),
-            f"watchdog did not report STALE within 1 s of deactivating joint_state_broadcaster: {self._watchdog}",
+            f"watchdog did not report STALE within 1 s of deactivating the joint state broadcasters: {self._watchdog}",
         )
 
         self._watchdog.clear()
         restored = self._switch_controllers(
             deactivate=[],
-            activate=["joint_state_broadcaster"],
+            activate=list(JOINT_STATE_BROADCASTERS),
         )
-        self.assertTrue(restored.ok, f"failed to reactivate joint_state_broadcaster: {restored.message}")
+        self.assertTrue(restored.ok, f"failed to reactivate the joint state broadcasters: {restored.message}")
         self._spin_until(
             lambda: any(data == "OK" for _stamp, data in self._watchdog),
             3.0,
@@ -856,7 +903,8 @@ class TestTwoArmChecks(unittest.TestCase):
         )
         listed = self._call(self._list_controllers, ListControllers.Request(), 30.0)
         states = {controller.name: controller.state for controller in listed.controller}
-        self.assertEqual(states.get("joint_state_broadcaster"), "active", f"broadcaster state: {states}")
+        for name in JOINT_STATE_BROADCASTERS:
+            self.assertEqual(states.get(name), "active", f"broadcaster state: {states}")
 
     def _switch_controllers(self, deactivate, activate):
         request = SwitchController.Request()

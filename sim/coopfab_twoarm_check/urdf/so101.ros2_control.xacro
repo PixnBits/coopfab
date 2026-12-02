@@ -1,0 +1,89 @@
+<?xml version="1.0"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+
+  One ros2_control system per SO-101 arm. Upstream names every system
+  SO_ARM101, which collides when two arms share a controller manager.
+  hardware_name is left_SO_ARM101 or right_SO_ARM101.
+
+  Joint interfaces mirror so_arm101_description/control/so_arm101.ros2_control.xacro
+  at ros2_so_arm e166df9d. The default hardware plugin is mock_components.
+  ros2_control_hardware_type:=real selects the Feetech plugin (one arg).
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro
+    name="so101_ros2_control"
+    params="prefix hardware_name ros2_control_hardware_type:=mock_components usb_port:=/dev/LeRobotFollower">
+    <ros2_control name="${hardware_name}" type="system">
+      <hardware>
+        <xacro:if value="${ros2_control_hardware_type == 'mock_components'}">
+          <plugin>mock_components/GenericSystem</plugin>
+        </xacro:if>
+        <xacro:if value="${ros2_control_hardware_type == 'real'}">
+          <plugin>feetech_ros2_driver/FeetechHardwareInterface</plugin>
+          <param name="usb_port">${usb_port}</param>
+        </xacro:if>
+      </hardware>
+
+      <joint name="${prefix}shoulder_pan_joint">
+        <param name="initial_position">0.0</param>
+        <param name="id">1</param>
+        <param name="p_cofficient">8</param>
+        <param name="offset">2048</param>
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+
+      <joint name="${prefix}shoulder_lift_joint">
+        <param name="id">2</param>
+        <param name="p_cofficient">16</param>
+        <param name="offset">2125</param>
+        <param name="initial_position">0.0</param>
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+
+      <joint name="${prefix}elbow_flex_joint">
+        <param name="id">3</param>
+        <param name="offset">2080</param>
+        <param name="p_cofficient">16</param>
+        <param name="initial_position">0.0</param>
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+
+      <joint name="${prefix}wrist_flex_joint">
+        <param name="id">4</param>
+        <param name="offset">3110</param>
+        <param name="p_cofficient">16</param>
+        <param name="initial_position">0.0</param>
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+
+      <joint name="${prefix}wrist_roll_joint">
+        <param name="id">5</param>
+        <param name="offset">1024</param>
+        <param name="p_cofficient">16</param>
+        <param name="initial_position">0.0</param>
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+
+      <joint name="${prefix}gripper_joint">
+        <param name="id">6</param>
+        <param name="offset">2070</param>
+        <param name="p_cofficient">16</param>
+        <param name="initial_position">0.0</param>
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+    </ros2_control>
+  </xacro:macro>
+</robot>
