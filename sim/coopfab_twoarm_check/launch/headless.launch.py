@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Headless dual-Panda bringup.
+"""Headless dual SO-101 bringup.
 
-Same nodes as dual_arm_panda_moveit_config 3.1.0 demo.launch.py, without RViz:
-move_group, robot_state_publisher, ros2_control_node on the stock mock
-hardware, and spawners for joint_state_broadcaster, left_arm_controller, and
-right_arm_controller. robot_description is this package's close-base xacro
-(bases 0.70 m apart). See urdf/dual_panda_close.urdf.xacro for the shared band.
+Nodes: move_group, robot_state_publisher, ros2_control_node on mock
+hardware, the watchdog, and spawners. No RViz.
+
+Prefixes left_ and right_ are fixed in urdf/so101_dual_close.urdf.xacro.
+Upstream's controllers_bringup launch maps its namespace argument onto the
+xacro prefix; this file does not. Each arm has its own joint-state
+broadcaster, trajectory controller, and gripper controller. Both
+broadcasters publish /joint_states, restricted to that arm's joints.
+
+Spawn order: both broadcasters, then the trajectory and gripper controllers.
 """
 
 import os
+import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -18,32 +24,50 @@ from launch_ros.actions import Node
 from moveit_configs_utils import MoveItConfigsBuilder
 
 
+def _drop_duplicate_material_defs(urdf_xml):
+    """Drop repeated full <material> definitions.
+
+    so_arm101_macro.xacro defines materials named 3d_printed and sts3215 on
+    every instantiation. urdfdom rejects a second definition that also
+    carries a color. Childless reference tags are kept.
+    """
+    root = ET.fromstring(urdf_xml)
+    parent_of = {child: parent for parent in root.iter() for child in list(parent)}
+    seen = set()
+    for material in list(root.iter("material")):
+        name = material.get("name")
+        has_body = len(list(material)) > 0
+        if not name or not has_body:
+            continue
+        if name in seen:
+            parent_of[material].remove(material)
+        else:
+            seen.add(name)
+    return ET.tostring(root, encoding="unicode")
+
+
 def generate_launch_description():
     share = get_package_share_directory("coopfab_twoarm_check")
-    description_xacro = os.path.join(share, "urdf", "dual_panda_close.urdf.xacro")
-    panda_share = get_package_share_directory("dual_arm_panda_moveit_config")
-    ros2_controllers_path = os.path.join(panda_share, "config", "ros2_controllers.yaml")
+    description_xacro = os.path.join(share, "urdf", "so101_dual_close.urdf.xacro")
+    ros2_controllers_path = os.path.join(share, "config", "ros2_controllers.yaml")
 
-    # The builder warns that it cannot infer config/dual_arm_panda.urdf and
-    # config/dual_arm_panda.srdf. Those defaults are not loaded. file_path
-    # below selects this package's close-base xacro and the stock
-    # config/panda.srdf. OMPL comes from the stock config/ompl_planning.yaml.
-    # moveit_controllers.yaml is passed here; ros2_controllers.yaml is passed
-    # to the controller manager below. Both are stock dual_arm_panda files.
+    # package_name is this package, not a *_moveit_config package. There is
+    # no upstream so_arm101_moveit_config. File paths below are the composed
+    # dual-arm configs. planning_scene_monitor stays at the builder default,
+    # which publishes /monitored_planning_scene.
     moveit_config = (
-        MoveItConfigsBuilder("dual_arm_panda")
+        MoveItConfigsBuilder("so101_dual", package_name="coopfab_twoarm_check")
         .robot_description(file_path=description_xacro)
-        .robot_description_semantic(file_path="config/panda.srdf")
+        .robot_description_semantic(file_path="config/so101_dual.srdf")
+        .robot_description_kinematics(file_path="config/kinematics.yaml")
+        .joint_limits(file_path="config/joint_limits.yaml")
         .trajectory_execution(file_path="config/moveit_controllers.yaml")
         .planning_pipelines(pipelines=["ompl"])
         .to_moveit_configs()
     )
-    # The stock ompl yaml names the single-arm groups. Point the real groups
-    # at those planner configs so left_panda_arm / right_panda_arm can plan.
-    ompl = moveit_config.planning_pipelines.get("ompl", {})
-    if "panda_arm" in ompl:
-        ompl.setdefault("left_panda_arm", ompl["panda_arm"])
-        ompl.setdefault("right_panda_arm", ompl["panda_arm"])
+    description = moveit_config.robot_description.get("robot_description")
+    if isinstance(description, str):
+        moveit_config.robot_description["robot_description"] = _drop_duplicate_material_defs(description)
 
     move_group_node = Node(
         package="moveit_ros_move_group",
@@ -74,11 +98,6 @@ def generate_launch_description():
         output="screen",
     )
 
-    # The stock yaml has controller types under controller_manager and joint
-    # lists under left_arm_controller / right_arm_controller. It has no
-    # joint_state_broadcaster parameter block. Passing that file to the
-    # joint-state spawner makes some Jazzy spawners abort on the missing key.
-    # The broadcaster publishes every state interface with its defaults.
     spawner_args = [
         "--controller-manager",
         "/controller_manager",
@@ -88,15 +107,23 @@ def generate_launch_description():
     joint_state_spawner = Node(
         package="controller_manager",
         executable="spawner",
-        arguments=["joint_state_broadcaster", *spawner_args],
+        arguments=[
+            "left_joint_state_broadcaster",
+            "right_joint_state_broadcaster",
+            *spawner_args,
+            "--param-file",
+            ros2_controllers_path,
+        ],
         output="screen",
     )
     arm_spawner = Node(
         package="controller_manager",
         executable="spawner",
         arguments=[
-            "left_arm_controller",
-            "right_arm_controller",
+            "left_joint_trajectory_controller",
+            "right_joint_trajectory_controller",
+            "left_gripper_controller",
+            "right_gripper_controller",
             *spawner_args,
             "--param-file",
             ros2_controllers_path,

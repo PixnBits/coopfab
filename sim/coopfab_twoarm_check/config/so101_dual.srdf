@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+
+  Dual SO-101 semantic description. Groups follow the MoveIt 2 dual-arm
+  tutorial: one chain per arm, plus a gripper joint group.
+
+  disable_collisions is same-arm only. Left links against right links are
+  never disabled, so a shared-band overlap stays a collision.
+
+  Adjacent pairs are the parent/child links of every revolute joint, the
+  same set as so_arm100.srdf in ros2_so_arm (base, shoulder, upper_arm,
+  lower_arm, wrist, gripper, jaw). gripper_frame_link has no collision
+  mesh. Always-colliding non-adjacent pairs are appended by
+  scripts/generate_disable_collisions.py after sampling in the Jazzy image
+  (see that script and the package README). Cross-arm pairs are rejected
+  by the script even if a sample happens to overlap.
+-->
+<robot name="so101_dual">
+  <group name="left_arm">
+    <chain base_link="left_base_link" tip_link="left_gripper_frame_link"/>
+  </group>
+  <group name="right_arm">
+    <chain base_link="right_base_link" tip_link="right_gripper_frame_link"/>
+  </group>
+  <group name="left_gripper">
+    <joint name="left_gripper_joint"/>
+  </group>
+  <group name="right_gripper">
+    <joint name="right_gripper_joint"/>
+  </group>
+
+  <group_state name="ready" group="left_arm">
+    <joint name="left_shoulder_pan_joint" value="0"/>
+    <joint name="left_shoulder_lift_joint" value="0"/>
+    <joint name="left_elbow_flex_joint" value="0"/>
+    <joint name="left_wrist_flex_joint" value="0"/>
+    <joint name="left_wrist_roll_joint" value="0"/>
+  </group_state>
+  <group_state name="ready" group="right_arm">
+    <joint name="right_shoulder_pan_joint" value="0"/>
+    <joint name="right_shoulder_lift_joint" value="0"/>
+    <joint name="right_elbow_flex_joint" value="0"/>
+    <joint name="right_wrist_flex_joint" value="0"/>
+    <joint name="right_wrist_roll_joint" value="0"/>
+  </group_state>
+  <!-- FK of the pinned macro puts both gripper tips in the shared band. -->
+  <group_state name="reach" group="left_arm">
+    <joint name="left_shoulder_pan_joint" value="-0.8"/>
+    <joint name="left_shoulder_lift_joint" value="-0.6"/>
+    <joint name="left_elbow_flex_joint" value="0.14"/>
+    <joint name="left_wrist_flex_joint" value="1.3"/>
+    <joint name="left_wrist_roll_joint" value="0"/>
+  </group_state>
+  <group_state name="reach" group="right_arm">
+    <joint name="right_shoulder_pan_joint" value="0.8"/>
+    <joint name="right_shoulder_lift_joint" value="-0.6"/>
+    <joint name="right_elbow_flex_joint" value="0.14"/>
+    <joint name="right_wrist_flex_joint" value="1.3"/>
+    <joint name="right_wrist_roll_joint" value="0"/>
+  </group_state>
+  <group_state name="open" group="left_gripper">
+    <joint name="left_gripper_joint" value="1.0"/>
+  </group_state>
+  <group_state name="closed" group="left_gripper">
+    <joint name="left_gripper_joint" value="0"/>
+  </group_state>
+  <group_state name="open" group="right_gripper">
+    <joint name="right_gripper_joint" value="1.0"/>
+  </group_state>
+  <group_state name="closed" group="right_gripper">
+    <joint name="right_gripper_joint" value="0"/>
+  </group_state>
+
+  <end_effector name="left_gripper_ee" parent_link="left_gripper_link" group="left_gripper" parent_group="left_arm"/>
+  <end_effector name="right_gripper_ee" parent_link="right_gripper_link" group="right_gripper" parent_group="right_arm"/>
+
+  <disable_collisions link1="left_base_link" link2="left_shoulder_link" reason="Adjacent"/>
+  <disable_collisions link1="left_shoulder_link" link2="left_upper_arm_link" reason="Adjacent"/>
+  <disable_collisions link1="left_upper_arm_link" link2="left_lower_arm_link" reason="Adjacent"/>
+  <disable_collisions link1="left_lower_arm_link" link2="left_wrist_link" reason="Adjacent"/>
+  <disable_collisions link1="left_wrist_link" link2="left_gripper_link" reason="Adjacent"/>
+  <disable_collisions link1="left_gripper_link" link2="left_jaw_link" reason="Adjacent"/>
+  <disable_collisions link1="right_base_link" link2="right_shoulder_link" reason="Adjacent"/>
+  <disable_collisions link1="right_shoulder_link" link2="right_upper_arm_link" reason="Adjacent"/>
+  <disable_collisions link1="right_upper_arm_link" link2="right_lower_arm_link" reason="Adjacent"/>
+  <disable_collisions link1="right_lower_arm_link" link2="right_wrist_link" reason="Adjacent"/>
+  <disable_collisions link1="right_wrist_link" link2="right_gripper_link" reason="Adjacent"/>
+  <disable_collisions link1="right_gripper_link" link2="right_jaw_link" reason="Adjacent"/>
+</robot>

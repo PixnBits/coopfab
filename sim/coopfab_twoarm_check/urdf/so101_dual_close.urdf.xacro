@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+
+  Two SO-101 arms. Prefixes are fixed here (left_ / right_). Upstream's
+  controllers_bringup.launch.py maps its namespace argument onto the xacro
+  prefix; this composition does not, so both arms share one controller
+  manager and one /joint_states topic.
+
+  The macro is so_arm101 from so_arm101_description/urdf/so_arm101_macro.xacro
+  (ros2_so_arm e166df9d). Both arms use the same color so the macro's global
+  material names do not disagree. The launch file also drops a repeated
+  full material definition if urdfdom would reject it.
+
+  Base poses, world frame, metres. Chosen from forward kinematics of the
+  pinned macro: an outstretched SO-101 tip is about 0.39 m from its base,
+  and the sampled workspace reaches roughly 0.48 m along local +X.
+    left_base_link   xyz="0 -0.15 0" rpy="0 0 0"
+    right_base_link  xyz="0  0.15 0" rpy="0 0 0"
+    separation       0.30 m along Y
+
+  Shared band, world frame, metres. Both gripper_frame_link tips can reach
+  it (band centre is about 0.33 m from each base):
+    x in [0.16, 0.26]
+    y in [-0.04, 0.04]
+    z in [0.16, 0.26]
+
+  Real hardware is the xacro arg ros2_control_hardware_type:=real
+  (default mock_components).
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="so101_dual">
+  <xacro:arg name="ros2_control_hardware_type" default="mock_components"/>
+  <xacro:arg name="left_usb_port" default="/dev/LeRobotFollower"/>
+  <xacro:arg name="right_usb_port" default="/dev/LeRobotFollower"/>
+
+  <link name="world"/>
+
+  <xacro:include filename="$(find so_arm101_description)/urdf/so_arm101_macro.xacro"/>
+  <xacro:include filename="$(find coopfab_twoarm_check)/urdf/so101.ros2_control.xacro"/>
+
+  <xacro:so_arm101
+    prefix="left_"
+    color="0.2 0.7 0.85 1.0"
+    parent="world"
+    x="0"
+    y="-0.15"
+    z="0"
+    roll="0"
+    pitch="0"
+    yaw="0"/>
+  <xacro:so_arm101
+    prefix="right_"
+    color="0.2 0.7 0.85 1.0"
+    parent="world"
+    x="0"
+    y="0.15"
+    z="0"
+    roll="0"
+    pitch="0"
+    yaw="0"/>
+
+  <xacro:so101_ros2_control
+    prefix="left_"
+    hardware_name="left_SO_ARM101"
+    ros2_control_hardware_type="$(arg ros2_control_hardware_type)"
+    usb_port="$(arg left_usb_port)"/>
+  <xacro:so101_ros2_control
+    prefix="right_"
+    hardware_name="right_SO_ARM101"
+    ros2_control_hardware_type="$(arg ros2_control_hardware_type)"
+    usb_port="$(arg right_usb_port)"/>
+</robot>

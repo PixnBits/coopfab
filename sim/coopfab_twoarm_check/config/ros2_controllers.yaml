@@ -1,0 +1,84 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 50
+
+    left_joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    right_joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    left_joint_trajectory_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+    right_joint_trajectory_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+    left_gripper_controller:
+      type: parallel_gripper_action_controller/GripperActionController
+    right_gripper_controller:
+      type: parallel_gripper_action_controller/GripperActionController
+
+# joints alone is not enough. joint_state_broadcaster 4.43 publishes every
+# state interface unless both joints and interfaces are set.
+left_joint_state_broadcaster:
+  ros__parameters:
+    joints:
+      - left_shoulder_pan_joint
+      - left_shoulder_lift_joint
+      - left_elbow_flex_joint
+      - left_wrist_flex_joint
+      - left_wrist_roll_joint
+      - left_gripper_joint
+    interfaces:
+      - position
+      - velocity
+
+right_joint_state_broadcaster:
+  ros__parameters:
+    joints:
+      - right_shoulder_pan_joint
+      - right_shoulder_lift_joint
+      - right_elbow_flex_joint
+      - right_wrist_flex_joint
+      - right_wrist_roll_joint
+      - right_gripper_joint
+    interfaces:
+      - position
+      - velocity
+
+left_joint_trajectory_controller:
+  ros__parameters:
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+    joints:
+      - left_shoulder_pan_joint
+      - left_shoulder_lift_joint
+      - left_elbow_flex_joint
+      - left_wrist_flex_joint
+      - left_wrist_roll_joint
+
+right_joint_trajectory_controller:
+  ros__parameters:
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+    joints:
+      - right_shoulder_pan_joint
+      - right_shoulder_lift_joint
+      - right_elbow_flex_joint
+      - right_wrist_flex_joint
+      - right_wrist_roll_joint
+
+left_gripper_controller:
+  ros__parameters:
+    joint: left_gripper_joint
+    allow_stalling: true
+
+right_gripper_controller:
+  ros__parameters:
+    joint: right_gripper_joint
+    allow_stalling: true

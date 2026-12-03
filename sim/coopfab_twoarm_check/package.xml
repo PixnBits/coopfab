@@ -2,7 +2,7 @@
 <package format="3">
   <name>coopfab_twoarm_check</name>
   <version>0.1.0</version>
-  <description>Headless dual-Panda shared-band collision check on mock hardware.</description>
+  <description>Headless dual SO-101 shared-band collision check on mock hardware.</description>
   <maintainer email="coopfab@localhost">CoopFab</maintainer>
   <license>Apache-2.0</license>
 
@@ -23,7 +23,10 @@
   <exec_depend>controller_manager</exec_depend>
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>joint_trajectory_controller</exec_depend>
-  <exec_depend>dual_arm_panda_moveit_config</exec_depend>
+  <exec_depend>parallel_gripper_controller</exec_depend>
+  <exec_depend>position_controllers</exec_depend>
+  <exec_depend>so_arm101_description</exec_depend>
+  <exec_depend>feetech_ros2_driver</exec_depend>
   <exec_depend>xacro</exec_depend>
   <exec_depend>rosbag2</exec_depend>
   <exec_depend>rosbag2_storage_mcap</exec_depend>

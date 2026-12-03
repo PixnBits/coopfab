@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# Headless Jazzy image for the dual-Panda shared-band check.
-# No GPU, RViz, Gazebo, or desktop packages.
-# Base digest and apt versions pinned 2026-11-30 (America/Phoenix)
+# Headless Jazzy image for the dual SO-101 shared-band check.
+# No GPU, RViz, Gazebo, MuJoCo, or desktop packages.
+# Base digest and the original apt versions pinned 2026-11-30 (America/Phoenix)
 # from coopfab-sim:jazzy / ros:jazzy-ros-base-noble.
+# SO-101 description: https://github.com/ros-physical-ai/ros2_so_arm
+#   e166df9d51f43b24da9b99047c6c51c306bda74f (package so_arm101_description only).
+# feetech_ros2_driver apt pin matches package.xml at
+#   18aed7fb26d3e2b4c0b47762f39d8698b7032422 (not built from source).
 FROM ros:jazzy-ros-base-noble@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca357e30432a3182031bfad6
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -18,7 +22,6 @@ RUN apt-get update \
         ros-jazzy-moveit-kinematics=2.12.4-1noble.20261105.175232 \
         ros-jazzy-moveit-planners-ompl=2.12.4-1noble.20261105.174055 \
         ros-jazzy-moveit-ros-move-group=2.12.4-1noble.20261105.180211 \
-        ros-jazzy-dual-arm-panda-moveit-config=3.1.0-1noble.20261105.114918 \
         ros-jazzy-rosbag2=0.26.11-1noble.20261105.164454 \
         ros-jazzy-rosbag2-storage-mcap=0.26.11-1noble.20261105.125916 \
         ros-jazzy-launch-testing-ros=0.26.13-1noble.20261105.101710 \
@@ -26,9 +29,35 @@ RUN apt-get update \
         ros-jazzy-ros2-controllers=4.43.1-1noble.20261105.164907 \
         ros-jazzy-joint-state-broadcaster=4.43.1-1noble.20261105.142814 \
         ros-jazzy-joint-trajectory-controller=4.43.1-1noble.20261105.142658 \
+        ros-jazzy-parallel-gripper-controller=4.43.1-1noble.20261105.143416 \
+        ros-jazzy-position-controllers=4.43.1-1noble.20261105.145637 \
+        ros-jazzy-feetech-ros2-driver=0.2.2-1noble.20261105.145749 \
         ros-jazzy-robot-state-publisher=3.3.4-1noble.20261105.103958 \
         ros-jazzy-xacro=2.1.1-1noble.20261025.230251 \
     && rm -rf /var/lib/apt/lists/*
+
+# Fetch the pinned ros2_so_arm commit and install only so_arm101_description.
+# Meshes stay in the image install space; they are not vendored into the repo.
+ARG SO_ARM_SHA=e166df9d51f43b24da9b99047c6c51c306bda74f
+RUN <<EOF
+set -eux
+mkdir -p /tmp/ros2_so_arm /opt/so_arm_ws/src
+cd /tmp/ros2_so_arm
+git init
+git remote add origin https://github.com/ros-physical-ai/ros2_so_arm.git
+git fetch --depth 1 origin ${SO_ARM_SHA}
+git checkout FETCH_HEAD
+test "$(git rev-parse HEAD)" = "${SO_ARM_SHA}"
+cp -a so_arm101_description /opt/so_arm_ws/src/
+cd /opt/so_arm_ws
+set +e
+set +u
+. /opt/ros/jazzy/setup.sh
+set -e
+colcon build --packages-select so_arm101_description
+test -f /opt/so_arm_ws/install/setup.bash
+rm -rf /tmp/ros2_so_arm /opt/so_arm_ws/build /opt/so_arm_ws/log /opt/so_arm_ws/src
+EOF
 
 RUN mkdir -m 777 /ws
 

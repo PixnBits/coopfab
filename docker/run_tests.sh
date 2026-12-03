@@ -9,7 +9,14 @@ set -o pipefail
 # setup.bash references variables that are unset under `set -u`.
 set +u
 source /opt/ros/jazzy/setup.bash
+# SO-101 description install. Source before the /ws overlay so this
+# underlay is on AMENT_PREFIX_PATH when the workspace is built and tested.
+source /opt/so_arm_ws/install/setup.bash
 set -u
+if ! ros2 pkg prefix so_arm101_description >/dev/null 2>&1; then
+    echo "so_arm101_description is not on AMENT_PREFIX_PATH" >&2
+    exit 1
+fi
 cd /ws
 mkdir -p /ws/src/coopfab/artifacts/logs
 
@@ -42,6 +49,10 @@ fi
 set +u
 source /ws/install/setup.bash
 set -u
+if ! ros2 pkg prefix so_arm101_description >/dev/null 2>&1; then
+    echo "so_arm101_description missing after the /ws overlay" >&2
+    exit 1
+fi
 # Isolated install: the ament index lives under the package prefix, not /ws/install.
 export AMENT_PREFIX_PATH="/ws/install/coopfab_twoarm_check${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}"
 echo "AMENT_PREFIX_PATH=${AMENT_PREFIX_PATH}"
