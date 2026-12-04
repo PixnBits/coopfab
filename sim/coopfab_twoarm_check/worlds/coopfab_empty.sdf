@@ -1,0 +1,48 @@
+<?xml version="1.0" ?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+
+  Headless world for the dual SO-101 Gazebo bringup.
+
+  Plugin set matches Gazebo Harmonic examples/worlds/empty.sdf (gz-sim8).
+  The ground plane is omitted: so_arm101_macro.xacro at e166df9 places the
+  base_link collision origin at z=-0.0024, and this task fixes both bases
+  at world z=0, so empty.sdf's plane intersects the base mesh.
+
+  Physics type "ignored" lets `gz sim --physics-engine
+  gz-physics-bullet-featherstone-plugin` select the engine, same flag
+  upstream so_arm_gz uses. No GUI plugins.
+-->
+<sdf version="1.8">
+  <world name="coopfab">
+    <gravity>0 0 -9.8</gravity>
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+    <plugin
+      filename="gz-sim-physics-system"
+      name="gz::sim::systems::Physics">
+    </plugin>
+    <plugin
+      filename="gz-sim-user-commands-system"
+      name="gz::sim::systems::UserCommands">
+    </plugin>
+    <plugin
+      filename="gz-sim-scene-broadcaster-system"
+      name="gz::sim::systems::SceneBroadcaster">
+    </plugin>
+    <plugin
+      filename="gz-sim-contact-system"
+      name="gz::sim::systems::Contact">
+    </plugin>
+
+    <light type="directional" name="sun">
+      <cast_shadows>false</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.8 0.8 0.8 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+  </world>
+</sdf>

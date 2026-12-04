@@ -45,6 +45,23 @@ Arm joints: `shoulder_pan_joint`, `shoulder_lift_joint`, `elbow_flex_joint`, `wr
 
 `config/so101_dual.srdf` disables collisions only between links of the same arm (adjacent parent/child links, and any always-colliding same-arm pairs added later). Left links stay collidable with right links. `scripts/generate_disable_collisions.py` rewrites that block from the adjacent list plus an optional JSON tally of same-arm contact fractions (a pair at or above 95% is `Default`). Cross-arm keys in the tally are ignored.
 
+## Nozzle TCP
+
+Each arm has a fixed frame `{side}_nozzle_tcp` on `{side}_gripper_frame_link`. The origin is a placeholder `0 0 0.01` m in that frame: +10 mm along gripper-frame +Z, which continues out from the wrist (`gripper_frame_joint` is `rpy="0 3.14159 0"` with its origin mostly along gripper-link -Z). This is not a measured hotend mount. The link copies the upstream `gripper_frame_link` dummy inertial (mass `1e-9`, inertia all zeros) and has no collision mesh. Arm link masses, inertias, and collision meshes stay the ones in `so_arm101_macro.xacro` at `e166df9d`.
+
+## Gazebo (optional, not the default)
+
+`launch/headless_gz.launch.py` is the physics bringup. `launch/headless.launch.py` is unchanged and still uses `mock_components`. The Gazebo launch:
+
+- runs server-only `gz sim -s -r` with `gz-physics-bullet-featherstone-plugin` (no gz-gui, no RViz, no GPU). That engine rejects two world-fixed roots in one model (gz-physics#550), so the Gazebo URDF fixes `right_base_link` to `left_base_link` at `0 0.30 0` m. The world pose stays `(0, 0.15, 0)`. Mock bringup still fixes both bases to `world`.
+- spawns the same dual xacro with `ros2_control_hardware_type:=gazebo` and `gz_ros2_control/GazeboSimSystem`
+- bridges `/clock`, sets `use_sim_time` on the ROS graph, and keeps `GZ_IP=127.0.0.1`
+- starts the same six controllers, `robot_state_publisher`, the watchdog, MoveIt, and `fake_print_head`
+
+`fake_print_head` drives one nozzle at a time along a short line inside the shared band and publishes the measured TCP as a `visualization_msgs/Marker` line strip on `/coopfab/deposited_path`. There is no filament or extrusion model. The world file omits the ground plane because the base meshes sit on `z=0`.
+
+Check G's Cartesian tolerance is a budget measured in this sim: peak 1.7 mm and RMS 1.1 mm. That is twice the print-head peak of 0.814 mm and RMS of 0.528 mm from the measurement run, rounded up to 0.1 mm. It is not a hardware spec. Check H deactivates the parked arm's trajectory controller; the print head cancels the arm that is still on the line.
+
 ## Run the container test
 
 From the repo root, on a machine that already has Docker:

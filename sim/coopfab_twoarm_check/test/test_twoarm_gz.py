@@ -1,0 +1,653 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Launch test for the headless Gazebo dual SO-101 bringup.
+
+Checks F-H run against launch/headless_gz.launch.py, not the mock launch.
+A-E stay in test_twoarm.py.
+
+Check G's Cartesian tolerance is a budget measured on this sim (Gazebo
+Harmonic, Bullet Featherstone, gz_ros2_control position-to-velocity loop
+with position_proportional_gain 0.5 at the 50 Hz controller update).
+It is not a hardware repeatability spec.
+"""
+
+import math
+import os
+import signal
+import subprocess
+import time
+import unittest
+
+import pytest
+import rclpy
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
+from rcl_interfaces.srv import GetParameters
+from geometry_msgs.msg import PoseStamped
+from launch import LaunchDescription
+from launch.actions import IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch_testing.actions import ReadyToTest
+from moveit_msgs.msg import RobotState
+from moveit_msgs.srv import GetPositionFK, GetStateValidity
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState
+from std_msgs.msg import String
+
+from coopfab_twoarm_check.toolpath import (
+    ARM_JOINT_SUFFIXES,
+    COMMAND_TOPIC,
+    DEPOSITED_TOPIC,
+    DESIRED_TOPIC,
+    MIN_LINE_M,
+    in_band,
+)
+
+REPO = os.environ.get("COOPFAB_ROOT", "/ws/src/coopfab")
+ARTIFACTS = os.path.join(REPO, "artifacts")
+
+# Sim-derived tracking budget, metres. Twice the denser print-head error in
+# artifacts/logs/run_tests_measure7.log ("G done peak_m=0.000814
+# rms_m=0.000528", 6905 samples), rounded up to 0.1 mm. The launch-test
+# sampler on that run was lower (left peak 0.000397 m / rms 0.000294 m,
+# right peak 0.000404 m / rms 0.000298 m, 29 samples each). Not the 0.4 mm
+# nozzle width and not a robot spec.
+SIM_TRACKING_PEAK_BUDGET_M = 0.0017
+SIM_TRACKING_RMS_BUDGET_M = 0.0011
+
+CONTROLLERS = (
+    "left_joint_state_broadcaster",
+    "right_joint_state_broadcaster",
+    "left_joint_trajectory_controller",
+    "right_joint_trajectory_controller",
+    "left_gripper_controller",
+    "right_gripper_controller",
+)
+GAZEBO_PLUGIN = "gz_ros2_control/GazeboSimSystem"
+BRINGUP_TIMEOUT_S = 180.0
+JOINT_FRESH_S = 2.0
+VEL_STOP_RAD_S = 0.05
+# Wall-clock cap for the peer arm to decay after the injected fault.
+# The sim-time stop budget is 8 s inside the print head; this wall cap
+# only absorbs a real-time factor below 1.
+STOP_TIMEOUT_S = 30.0
+
+JOINT_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
+)
+COMMAND_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+)
+REQUIRED_BAG_TOPICS = (
+    "/joint_states",
+    DEPOSITED_TOPIC,
+    "/clock",
+    "/coopfab/watchdog",
+)
+
+
+def _topic_message_counts(metadata_text):
+    loaded = yaml.safe_load(metadata_text)
+    if not isinstance(loaded, dict):
+        return {}
+    info = loaded.get("rosbag2_bagfile_information", loaded)
+    if not isinstance(info, dict):
+        return {}
+    entries = info.get("topics_with_message_count")
+    if not isinstance(entries, list):
+        return {}
+    counts = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        meta = entry.get("topic_metadata")
+        if not isinstance(meta, dict):
+            continue
+        name = meta.get("name")
+        if isinstance(name, str):
+            counts[name] = int(entry.get("message_count") or 0)
+    return counts
+
+
+def _fields(line):
+    parsed = {}
+    for token in line.split():
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        parsed[key] = value
+    return parsed
+
+
+def _dist(a, b):
+    return math.sqrt(sum((a[index] - b[index]) ** 2 for index in range(3)))
+
+
+def _stamp_sec(msg):
+    return float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+
+
+def _write_log(name, text):
+    log_dir = os.path.join(ARTIFACTS, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    path = os.path.join(log_dir, name)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(text)
+        if not text.endswith("\n"):
+            handle.write("\n")
+    print(text, flush=True)
+
+
+@pytest.mark.launch_test
+def generate_test_description():
+    share = get_package_share_directory("coopfab_twoarm_check")
+    launch_path = os.path.join(share, "launch", "headless_gz.launch.py")
+    return LaunchDescription(
+        [
+            IncludeLaunchDescription(PythonLaunchDescriptionSource(launch_path)),
+            ReadyToTest(),
+        ]
+    )
+
+
+class TestTwoArmGazeboChecks(unittest.TestCase):
+    """Checks F through H. One method so the bag and the fault stay ordered."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            rclpy.init()
+        except RuntimeError:
+            pass
+        cls.node = rclpy.create_node("coopfab_twoarm_gz_test")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.node.destroy_node()
+
+    def setUp(self):
+        self.node = type(self).node
+        self._seen_joints = {}
+        self._pos = {}
+        self._vel = {}
+        self._joint_msg = None
+        self._status = []
+        self._desired = {}
+        self._errors = {"left": [], "right": []}
+        self._last_sample = {"left": 0.0, "right": 0.0}
+        self._bag = None
+        self._bag_log = None
+        self._bag_dir = None
+        self._robot_description = ""
+        description_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        self.node.create_subscription(JointState, "/joint_states", self._on_joints, JOINT_QOS)
+        self.node.create_subscription(String, "/robot_description", self._on_description, description_qos)
+        self.node.create_subscription(String, "/coopfab/print_status", self._on_status, 10)
+        for side in ("left", "right"):
+            self.node.create_subscription(
+                PoseStamped,
+                DESIRED_TOPIC.format(side=side),
+                lambda msg, side=side: self._on_desired(side, msg),
+                10,
+            )
+        self._command_pub = self.node.create_publisher(String, COMMAND_TOPIC, COMMAND_QOS)
+        self._list_controllers = self.node.create_client(ListControllers, "/controller_manager/list_controllers")
+        self._list_hardware = self.node.create_client(
+            ListHardwareComponents, "/controller_manager/list_hardware_components"
+        )
+        self._rsp_params = self.node.create_client(GetParameters, "/robot_state_publisher/get_parameters")
+        self._switch = self.node.create_client(SwitchController, "/controller_manager/switch_controller")
+        self._fk = self.node.create_client(GetPositionFK, "/compute_fk")
+        self._validity = self.node.create_client(GetStateValidity, "/check_state_validity")
+
+    def _on_description(self, msg):
+        self._robot_description = msg.data
+
+    def _on_joints(self, msg):
+        self._joint_msg = msg
+        now = time.monotonic()
+        velocities = list(msg.velocity)
+        for index, name in enumerate(msg.name):
+            self._seen_joints[name] = now
+            self._pos[name] = float(msg.position[index])
+            if index < len(velocities):
+                self._vel[name] = float(velocities[index])
+
+    def _on_status(self, msg):
+        self._status.append((time.monotonic(), msg.data))
+
+    def _on_desired(self, side, msg):
+        pos = msg.pose.position
+        self._desired[side] = (time.monotonic(), (pos.x, pos.y, pos.z))
+
+    def _spin_until(self, predicate, timeout, detail):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+            if predicate():
+                return
+        self.fail(detail)
+
+    def _call(self, client, request, timeout):
+        self.assertTrue(client.wait_for_service(timeout_sec=timeout), f"service not available: {client.srv_name}")
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
+        self.assertTrue(future.done() and future.result() is not None, f"service call failed: {client.srv_name}")
+        return future.result()
+
+    def _publish_command(self, text):
+        msg = String()
+        msg.data = text
+        for _ in range(5):
+            self._command_pub.publish(msg)
+            rclpy.spin_once(self.node, timeout_sec=0.05)
+
+    def _status_lines(self):
+        return [line for _stamp, line in self._status]
+
+    def _wait_status(self, prefix, timeout):
+        found = {}
+
+        def _seen():
+            for _stamp, line in self._status:
+                if line.startswith(prefix):
+                    found["line"] = line
+                    return True
+            return False
+
+        self._spin_until(_seen, timeout, f"no status starting with {prefix!r}; last={self._status_lines()[-6:]}")
+        return found["line"]
+
+    def _fk_point(self, side):
+        link = f"{side}_nozzle_tcp"
+        request = GetPositionFK.Request()
+        request.header.frame_id = "world"
+        request.fk_link_names = [link]
+        state = RobotState()
+        state.is_diff = False
+        names = list(self._pos.keys())
+        state.joint_state.name = names
+        state.joint_state.position = [float(self._pos[name]) for name in names]
+        request.robot_state = state
+        response = self._call(self._fk, request, 30.0)
+        self.assertEqual(response.error_code.val, 1, f"FK failed for {link}")
+        pose = response.pose_stamped[0].pose.position
+        return (pose.x, pose.y, pose.z)
+
+    def _sample_tracking(self):
+        for side in ("left", "right"):
+            desired = self._desired.get(side)
+            if desired is None:
+                continue
+            stamp, point = desired
+            if stamp <= self._last_sample[side] + 0.15:
+                continue
+            if not any(name.startswith(f"{side}_") for name in self._pos):
+                continue
+            actual = self._fk_point(side)
+            self._errors[side].append(_dist(actual, point))
+            self._last_sample[side] = stamp
+
+    def _peak_vel(self, side):
+        values = [abs(self._vel.get(f"{side}_{suffix}", 0.0)) for suffix in ARM_JOINT_SUFFIXES]
+        return max(values) if values else 0.0
+
+    def test_checks_f_through_h(self):
+        self._start_bag()
+        try:
+            self._check_f_gazebo_hardware_and_joints()
+            self._check_g_toolpath()
+            self._check_h_arm_fault()
+        finally:
+            self._stop_bag()
+        self._check_bag_and_gitignore()
+
+    def _check_f_gazebo_hardware_and_joints(self):
+        self._spin_until(
+            self._list_controllers.service_is_ready,
+            BRINGUP_TIMEOUT_S,
+            "controller_manager list_controllers did not appear within 180 s",
+        )
+
+        def _controllers_active():
+            if not self._list_controllers.service_is_ready():
+                return False
+            future = self._list_controllers.call_async(ListControllers.Request())
+            rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
+            if not future.done() or future.result() is None:
+                return False
+            states = {controller.name: controller.state for controller in future.result().controller}
+            return all(states.get(name) == "active" for name in CONTROLLERS)
+
+        self._spin_until(
+            _controllers_active,
+            BRINGUP_TIMEOUT_S,
+            "the six SO-101 controllers did not all become active under Gazebo",
+        )
+        listed = self._call(self._list_controllers, ListControllers.Request(), 30.0)
+        states = {controller.name: controller.state for controller in listed.controller}
+        for name in CONTROLLERS:
+            self.assertEqual(states.get(name), "active", f"{name} is not active: {states}")
+
+        hardware = self._call(self._list_hardware, ListHardwareComponents.Request(), 30.0)
+        by_name = {component.name: component for component in hardware.component}
+        plugins = {}
+        for name in ("left_SO_ARM101", "right_SO_ARM101"):
+            self.assertIn(name, by_name, f"hardware components: {list(by_name)}")
+            plugin = by_name[name].plugin_name
+            plugins[name] = plugin
+            # gz_ros2_control's resource manager does not always copy the
+            # URDF plugin string into list_hardware_components. A non-empty
+            # name must be GazeboSimSystem. Mock's GenericSystem is never
+            # acceptable here.
+            self.assertNotIn("mock_components", plugin, f"{name} is still on mock hardware ({plugin})")
+            if plugin:
+                self.assertIn(GAZEBO_PLUGIN, plugin, f"{name} plugin is {plugin}")
+        if "gz_ros2_control/GazeboSimSystem" not in self._robot_description:
+            request = GetParameters.Request()
+            request.names = ["robot_description"]
+            response = self._call(self._rsp_params, request, 30.0)
+            self.assertTrue(response.values, "robot_state_publisher has no robot_description parameter")
+            self._robot_description = response.values[0].string_value
+        self.assertIn("gz_ros2_control/GazeboSimSystem", self._robot_description)
+        self.assertNotIn("mock_components/GenericSystem", self._robot_description)
+        self.assertEqual(self._robot_description.count("gz_ros2_control/GazeboSimSystem"), 2)
+
+        def _joints_ready():
+            now = time.monotonic()
+            fresh = {name for name, stamp in self._seen_joints.items() if now - stamp <= JOINT_FRESH_S}
+            needed = [f"{side}_{suffix}" for side in ("left", "right") for suffix in ARM_JOINT_SUFFIXES]
+            needed += ["left_gripper_joint", "right_gripper_joint"]
+            return all(name in fresh for name in needed)
+
+        self._spin_until(_joints_ready, 30.0, f"prefixed joint states missing: {sorted(self._seen_joints)}")
+        _write_log("check_f.log", f"Check F: pass plugins={plugins}")
+
+    def _check_g_toolpath(self):
+        self._publish_command("start_g")
+        end = time.monotonic() + 240.0
+        saw_done = False
+        while time.monotonic() < end:
+            rclpy.spin_once(self.node, timeout_sec=0.05)
+            if any(line.startswith("G done") for line in self._status_lines()):
+                # Keep sampling until the done line, then one last pass.
+                self._sample_tracking()
+                saw_done = True
+                break
+            self._sample_tracking()
+        self.assertTrue(saw_done, f"print head did not finish the toolpath: {self._status_lines()[-8:]}")
+        begins = [_fields(line) for line in self._status_lines() if line.startswith("trace_begin ")]
+        self.assertGreaterEqual(len(begins), 2, f"expected two toolpaths, got {self._status_lines()}")
+        for fields in begins[:2]:
+            start = (float(fields["x0"]), float(fields["y0"]), float(fields["z0"]))
+            goal = (float(fields["x1"]), float(fields["y1"]), float(fields["z1"]))
+            self.assertTrue(in_band(start), f"toolpath start {start} is outside the band")
+            self.assertTrue(in_band(goal), f"toolpath end {goal} is outside the band")
+            self.assertGreaterEqual(_dist(start, goal), MIN_LINE_M, f"toolpath is shorter than {MIN_LINE_M} m")
+        lines = ["Check G sim-derived budget peak_m={:.4f} rms_m={:.4f}".format(
+            SIM_TRACKING_PEAK_BUDGET_M, SIM_TRACKING_RMS_BUDGET_M
+        )]
+        measured = {}
+        for side in ("left", "right"):
+            samples = self._errors[side]
+            if len(samples) < 5:
+                lines.append(f"side={side} samples={len(samples)} peak_m=n/a rms_m=n/a")
+                continue
+            peak = max(samples)
+            rms = math.sqrt(sum(value * value for value in samples) / len(samples))
+            measured[side] = (peak, rms, len(samples))
+            lines.append(f"side={side} samples={len(samples)} peak_m={peak:.6f} rms_m={rms:.6f}")
+        _write_log("check_g_tracking.log", "\n".join(lines))
+        for side in ("left", "right"):
+            samples = self._errors[side]
+            self.assertGreaterEqual(len(samples), 5, f"{side} tracking samples: {len(samples)}")
+            peak, rms, _count = measured[side]
+            self.assertLessEqual(
+                peak,
+                SIM_TRACKING_PEAK_BUDGET_M,
+                f"{side} peak Cartesian error {peak:.4f} m exceeds the sim budget "
+                f"{SIM_TRACKING_PEAK_BUDGET_M:.4f} m",
+            )
+            self.assertLessEqual(
+                rms,
+                SIM_TRACKING_RMS_BUDGET_M,
+                f"{side} RMS Cartesian error {rms:.4f} m exceeds the sim budget "
+                f"{SIM_TRACKING_RMS_BUDGET_M:.4f} m",
+            )
+
+    def _check_h_arm_fault(self):
+        self._publish_command("start_h")
+        line = self._wait_status("H motion started", 180.0)
+        fields = _fields(line)
+        moving = fields["moving"]
+        watch = fields["fault_watch"]
+        end_point = (float(fields["x1"]), float(fields["y1"]), float(fields["z1"]))
+        self.assertIn(moving, ("left", "right"))
+        self.assertTrue(watch.endswith("_joint_trajectory_controller"))
+        at_inject = self._fk_point(moving)
+        inject_stamp = _stamp_sec(self._joint_msg) if self._joint_msg is not None else None
+        inject_wall = time.monotonic()
+        switched = self._switch_controllers(deactivate=[watch], activate=[])
+        self.assertTrue(switched.ok, f"failed to deactivate {watch}: {switched.message}")
+
+        def _stopped():
+            return self._peak_vel(moving) <= VEL_STOP_RAD_S
+
+        quiet_since = None
+        deadline = time.monotonic() + STOP_TIMEOUT_S
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self.node, timeout_sec=0.05)
+            if _stopped():
+                if quiet_since is None:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= 0.2:
+                    break
+            else:
+                quiet_since = None
+        self.assertIsNotNone(
+            quiet_since,
+            f"{moving} arm velocity did not decay after deactivating {watch}: peak={self._peak_vel(moving):.4f}",
+        )
+        self.assertGreaterEqual(time.monotonic() - quiet_since, 0.2)
+        stop_stamp = _stamp_sec(self._joint_msg) if self._joint_msg is not None else None
+        settled = self._fk_point(moving)
+        travel = _dist(at_inject, settled)
+        remaining = _dist(settled, end_point)
+        held = {f"{moving}_{suffix}": self._pos.get(f"{moving}_{suffix}", 0.0) for suffix in ARM_JOINT_SUFFIXES}
+        drift = {name: 0.0 for name in held}
+        quiet_end = time.monotonic() + 0.4
+        while time.monotonic() < quiet_end:
+            rclpy.spin_once(self.node, timeout_sec=0.05)
+            for name, value in held.items():
+                drift[name] = max(drift[name], abs(self._pos.get(name, value) - value))
+        for name, value in drift.items():
+            self.assertLess(value, 0.03, f"{name} kept moving after the stop (drift {value:.4f} rad)")
+        validity_request = GetStateValidity.Request()
+        state = RobotState()
+        state.is_diff = False
+        names = list(self._pos.keys())
+        state.joint_state.name = names
+        state.joint_state.position = [float(self._pos[name]) for name in names]
+        validity_request.robot_state = state
+        validity = self._call(self._validity, validity_request, 30.0)
+        self.assertTrue(
+            validity.valid,
+            "state after the arm fault is in collision: "
+            f"{[(c.contact_body_1, c.contact_body_2) for c in validity.contacts]}",
+        )
+        self.assertGreater(remaining, 0.008, f"{moving} arm reached the toolpath end after the fault")
+        self.assertLess(travel, 0.025, f"{moving} arm travelled {travel:.4f} m after the fault was injected")
+        sim_dt = None
+        if inject_stamp is not None and stop_stamp is not None:
+            sim_dt = stop_stamp - inject_stamp
+        wall_dt = time.monotonic() - inject_wall
+        text = (
+            f"Check H injection: deactivate {watch}; "
+            f"time_to_stop_sim_s={sim_dt if sim_dt is not None else 'n/a'}; "
+            f"time_to_stop_wall_s={wall_dt:.3f}; travel_m={travel:.4f}; remaining_m={remaining:.4f}"
+        )
+        _write_log("check_h_stop.log", text)
+        done = self._wait_status("H stopped", 20.0)
+        self.assertIn(moving, done)
+
+    def _switch_controllers(self, deactivate, activate):
+        request = SwitchController.Request()
+        request.activate_controllers = list(activate)
+        request.deactivate_controllers = list(deactivate)
+        request.strictness = SwitchController.Request.STRICT
+        request.activate_asap = True
+        request.timeout.sec = 5
+        return self._call(self._switch, request, 30.0)
+
+    def _start_bag(self):
+        os.makedirs(os.path.join(ARTIFACTS, "logs"), exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%S") + f"_{os.getpid()}"
+        self._bag_dir = os.path.join(ARTIFACTS, f"bag_gz_{stamp}")
+        qos_path = "/tmp/coopfab_gz_bag_qos.yaml"
+
+        def _qos_block(reliability, durability, depth):
+            return [
+                "  history: keep_last",
+                f"  depth: {depth}",
+                f"  reliability: {reliability}",
+                f"  durability: {durability}",
+                "  deadline:",
+                "    sec: 0",
+                "    nsec: 0",
+                "  lifespan:",
+                "    sec: 0",
+                "    nsec: 0",
+                "  liveliness: system_default",
+                "  liveliness_lease_duration:",
+                "    sec: 0",
+                "    nsec: 0",
+                "  avoid_ros_namespace_conventions: false",
+            ]
+
+        qos_lines = ["/joint_states:"]
+        qos_lines += _qos_block("best_effort", "volatile", 100)
+        qos_lines.append("/clock:")
+        qos_lines += _qos_block("best_effort", "volatile", 100)
+        qos_lines.append("/coopfab/watchdog:")
+        qos_lines += _qos_block("reliable", "volatile", 50)
+        qos_lines.append(f"{DEPOSITED_TOPIC}:")
+        qos_lines += _qos_block("reliable", "volatile", 50)
+        qos_lines.append("")
+        with open(qos_path, "w", encoding="utf-8") as qos_file:
+            qos_file.write("\n".join(qos_lines))
+        log_path = os.path.join(ARTIFACTS, "logs", "bag_gz_record.log")
+        self._bag_log = open(log_path, "w", encoding="utf-8")
+        self._bag = subprocess.Popen(
+            [
+                "ros2",
+                "bag",
+                "record",
+                "-s",
+                "mcap",
+                "-o",
+                self._bag_dir,
+                "--qos-profile-overrides-path",
+                qos_path,
+                "/joint_states",
+                "/clock",
+                "/coopfab/watchdog",
+                DEPOSITED_TOPIC,
+            ],
+            stdout=self._bag_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        time.sleep(1.0)
+        if self._bag.poll() is not None:
+            self._bag_log.flush()
+            self.fail(f"ros2 bag record exited early, see {log_path}")
+
+    def _stop_bag(self):
+        if self._bag is None:
+            return
+        if self._bag.poll() is None:
+            try:
+                os.killpg(self._bag.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            try:
+                self._bag.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self._bag.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    self._bag.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+        if self._bag_log is not None:
+            self._bag_log.close()
+            self._bag_log = None
+
+    def _check_bag_and_gitignore(self):
+        self.assertIsNotNone(self._bag_dir, "bag directory was not set")
+        self.assertTrue(self._bag_dir.startswith(ARTIFACTS + os.sep), f"bag is outside artifacts: {self._bag_dir}")
+        metadata = os.path.join(self._bag_dir, "metadata.yaml")
+        self.assertTrue(os.path.isfile(metadata), f"rosbag2 metadata missing under {self._bag_dir}")
+        info = subprocess.run(
+            ["ros2", "bag", "info", self._bag_dir],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        info_path = os.path.join(ARTIFACTS, "logs", "bag_gz_info.log")
+        with open(info_path, "w", encoding="utf-8") as handle:
+            handle.write(info.stdout)
+            handle.write(info.stderr)
+        self.assertEqual(info.returncode, 0, f"ros2 bag info failed: {info.stderr}")
+        mcaps = [name for name in os.listdir(self._bag_dir) if name.endswith(".mcap")]
+        self.assertTrue(mcaps, f"no mcap file in {self._bag_dir}")
+        mcap_path = os.path.join(self._bag_dir, mcaps[0])
+        self.assertGreater(os.path.getsize(mcap_path), 0, f"mcap is empty: {mcap_path}")
+        with open(metadata, encoding="utf-8") as metadata_file:
+            metadata_text = metadata_file.read()
+        counts = _topic_message_counts(metadata_text)
+        for topic in REQUIRED_BAG_TOPICS:
+            self.assertIn(topic, info.stdout, f"{topic} missing from ros2 bag info")
+            self.assertGreater(counts.get(topic, 0), 0, f"{topic} message_count is {counts.get(topic)}")
+        _write_log("bag_gz_counts.log", f"{self._bag_dir}\n" + "\n".join(f"{k} {v}" for k, v in sorted(counts.items())))
+
+        env = os.environ.copy()
+        probe = subprocess.run(
+            ["git", "-C", REPO, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if probe.returncode != 0 or probe.stdout.strip() != "true":
+            git_dir = "/tmp/coopfab-git"
+            if not os.path.isfile(os.path.join(git_dir, "HEAD")):
+                init = subprocess.run(["git", "init", "--bare", git_dir], capture_output=True, text=True, check=False)
+                self.assertEqual(init.returncode, 0, f"git init --bare failed: {init.stderr}")
+            env["GIT_DIR"] = git_dir
+            env["GIT_WORK_TREE"] = REPO
+        # `git status --short` hides ignored paths. Matching check E.
+        status = subprocess.run(
+            ["git", "-C", REPO, "status", "--short"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(status.returncode, 0, f"git status failed: {status.stderr}")
+        bag_name = os.path.basename(self._bag_dir)
+        for line in status.stdout.splitlines():
+            self.assertNotIn("artifacts", line, f"git status shows artifacts: {line}")
+            self.assertNotIn(bag_name, line, f"bag shows up in git status: {line}")

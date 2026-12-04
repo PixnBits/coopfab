@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Headless Jazzy image for the dual SO-101 shared-band check.
-# No GPU, RViz, Gazebo, MuJoCo, or desktop packages.
+# No GPU, no RViz, no MuJoCo, and no desktop packages.
+# Gazebo Harmonic (gz sim 8.x) is installed for the optional server-only
+# launch/headless_gz.launch.py path. The default launch is still mock
+# hardware. The launch does not start gz-gui or RViz and does not use a GPU.
 # Base digest and the original apt versions pinned 2026-11-30 (America/Phoenix)
 # from coopfab-sim:jazzy / ros:jazzy-ros-base-noble.
 # SO-101 description: https://github.com/ros-physical-ai/ros2_so_arm
@@ -11,6 +14,10 @@ FROM ros:jazzy-ros-base-noble@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca3
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+# Gazebo transport stays on loopback so `docker run --network none` can
+# still pass discovery between gz sim and ros_gz_bridge.
+ENV GZ_IP=127.0.0.1
+ENV GZ_PARTITION=coopfab
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -34,6 +41,10 @@ RUN apt-get update \
         ros-jazzy-feetech-ros2-driver=0.2.2-1noble.20261105.145749 \
         ros-jazzy-robot-state-publisher=3.3.4-1noble.20261105.103958 \
         ros-jazzy-xacro=2.1.1-1noble.20261025.230251 \
+        ros-jazzy-ros-gz=1.0.25-1noble.20261105.155008 \
+        ros-jazzy-ros-gz-sim=1.0.25-1noble.20261105.125630 \
+        ros-jazzy-ros-gz-bridge=1.0.25-1noble.20261105.093704 \
+        ros-jazzy-gz-ros2-control=1.2.20-1noble.20261105.145510 \
     && rm -rf /var/lib/apt/lists/*
 
 # Fetch the pinned ros2_so_arm commit and install only so_arm101_description.

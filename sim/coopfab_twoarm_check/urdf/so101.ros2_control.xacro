@@ -9,6 +9,8 @@
   Joint interfaces mirror so_arm101_description/control/so_arm101.ros2_control.xacro
   at ros2_so_arm e166df9d. The default hardware plugin is mock_components.
   ros2_control_hardware_type:=real selects the Feetech plugin (one arg).
+  ros2_control_hardware_type:=gazebo selects gz_ros2_control/GazeboSimSystem,
+  the plugin name in that same upstream file. Mock stays the default.
 -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:macro
@@ -22,6 +24,9 @@
         <xacro:if value="${ros2_control_hardware_type == 'real'}">
           <plugin>feetech_ros2_driver/FeetechHardwareInterface</plugin>
           <param name="usb_port">${usb_port}</param>
+        </xacro:if>
+        <xacro:if value="${ros2_control_hardware_type == 'gazebo'}">
+          <plugin>gz_ros2_control/GazeboSimSystem</plugin>
         </xacro:if>
       </hardware>
 
