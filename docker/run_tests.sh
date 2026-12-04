@@ -6,6 +6,11 @@
 set -u
 set -o pipefail
 
+# Gazebo transport on loopback. Do not clear these for `--network none`.
+export GZ_IP="${GZ_IP:-127.0.0.1}"
+export GZ_PARTITION="${GZ_PARTITION:-coopfab}"
+echo "GZ_IP=${GZ_IP} GZ_PARTITION=${GZ_PARTITION}"
+
 # setup.bash references variables that are unset under `set -u`.
 set +u
 source /opt/ros/jazzy/setup.bash

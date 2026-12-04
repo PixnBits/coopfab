@@ -17,17 +17,19 @@ setup(
         (os.path.join("share", package_name, "launch"), glob("launch/*launch.py")),
         (os.path.join("share", package_name, "urdf"), glob("urdf/*")),
         (os.path.join("share", package_name, "config"), glob("config/*")),
+        (os.path.join("share", package_name, "worlds"), glob("worlds/*")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
     maintainer="CoopFab",
     maintainer_email="coopfab@localhost",
-    description="Headless dual SO-101 shared-band collision check on mock hardware.",
+    description="Headless dual SO-101 shared-band check. Mock hardware is the default; Gazebo is optional.",
     license="Apache-2.0",
     tests_require=["pytest"],
     entry_points={
         "console_scripts": [
             "watchdog = coopfab_twoarm_check.watchdog:main",
+            "fake_print_head = coopfab_twoarm_check.print_head:main",
         ],
     },
 )
