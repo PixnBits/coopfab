@@ -16,10 +16,12 @@ import signal
 import subprocess
 import time
 import unittest
+from collections import deque
 
 import pytest
 import rclpy
 import yaml
+from rclpy.executors import SingleThreadedExecutor
 from ament_index_python.packages import get_package_share_directory
 from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
 from rcl_interfaces.srv import GetParameters
@@ -71,8 +73,23 @@ VEL_STOP_RAD_S = 0.05
 # The sim-time stop budget is 8 s inside the print head; this wall cap
 # only absorbs a real-time factor below 1.
 STOP_TIMEOUT_S = 30.0
+# Sim-time gap between retained check-G samples. The old sampler used 0.15 s
+# of wall receipt time, which collapses or stretches the window when the
+# real-time factor is not 1. Space on the desired pose's sim-time stamp.
+SAMPLE_PERIOD_SIM_S = 0.15
+# A joint snapshot further than this from the desired stamp is a different
+# part of the 40 mm line (50 Hz controller, 0.05 s = 2.5 cycles).
+JOINT_STAMP_SKEW_S = 0.05
 
 JOINT_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
+)
+# Match the print head. Reliable depth 10 let this subscription fill while
+# /joint_states (best effort) was the first ready callback, and the print
+# head's synchronous publish then stopped taking /clock.
+DESIRED_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
     depth=10,
@@ -155,6 +172,57 @@ def generate_test_description():
     )
 
 
+class _JointStateCache:
+    """Record /joint_states on the launch-test node.
+
+    rclpy.spin_once() puts that node on the global executor, runs one ready
+    callback, and removes the node. Removing it rebuilds the wait set. While
+    the print head's reliable desired pose is queued, the wait returns
+    immediately and this best-effort subscription is not taken, so the cache
+    stays at the toolpath start while desired walks the 40 mm line (peak
+    ~38.7 mm, RMS ~ length/sqrt(3)). A second executor loses the race against
+    that global executor and aborted controller_manager during bring-up.
+    The test keeps one executor. This object only stores positions.
+    """
+
+    def __init__(self):
+        self._pos = {}
+        self._vel = {}
+        self._seen = {}
+        self._history = deque(maxlen=500)
+
+    def bind(self, node):
+        # First subscription on the node, so a ready-set walk takes joints
+        # before a desired pose from the same wait.
+        node.create_subscription(JointState, "/joint_states", self._on_joints, JOINT_QOS)
+
+    def _on_joints(self, msg):
+        now = time.monotonic()
+        velocities = list(msg.velocity)
+        stamp = _stamp_sec(msg)
+        for index, name in enumerate(msg.name):
+            self._pos[name] = float(msg.position[index])
+            self._seen[name] = now
+            if index < len(velocities):
+                self._vel[name] = float(velocities[index])
+        self._history.append((stamp, dict(self._pos)))
+
+    def latest(self):
+        return dict(self._pos), dict(self._vel), dict(self._seen)
+
+    def match(self, stamp):
+        """Joint positions whose sim stamp is closest to `stamp`."""
+        if not self._history:
+            return None
+        best_stamp, best_pos = min(self._history, key=lambda item: abs(item[0] - stamp))
+        if abs(best_stamp - stamp) > JOINT_STAMP_SKEW_S:
+            return None
+        return best_stamp, dict(best_pos)
+
+    def close(self):
+        return
+
+
 class TestTwoArmGazeboChecks(unittest.TestCase):
     """Checks F through H. One method so the bag and the fault stay ordered."""
 
@@ -165,21 +233,32 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         except RuntimeError:
             pass
         cls.node = rclpy.create_node("coopfab_twoarm_gz_test")
+        # Leave the node on this executor. rclpy.spin_once() would add it to
+        # the global executor and remove it after every callback.
+        cls.executor = SingleThreadedExecutor()
+        cls.executor.add_node(cls.node)
 
     @classmethod
     def tearDownClass(cls):
+        try:
+            cls.executor.shutdown(timeout_sec=0.0)
+        except Exception as exc:
+            print(f"test executor shutdown failed: {exc}", flush=True)
         cls.node.destroy_node()
 
     def setUp(self):
         self.node = type(self).node
-        self._seen_joints = {}
-        self._pos = {}
-        self._vel = {}
-        self._joint_msg = None
+        self._executor = type(self).executor
+        self._joints = _JointStateCache()
+        # Before the desired subscriptions, so joints are first in the ready set.
+        self._joints.bind(self.node)
+        self.addCleanup(self._joints.close)
         self._status = []
-        self._desired = {}
+        self._trace_open = {"left": False, "right": False}
+        self._pending = []
+        self._skew_skips = {"left": 0, "right": 0}
         self._errors = {"left": [], "right": []}
-        self._last_sample = {"left": 0.0, "right": 0.0}
+        self._last_sample = {"left": -1.0, "right": -1.0}
         self._bag = None
         self._bag_log = None
         self._bag_dir = None
@@ -190,7 +269,6 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
         )
-        self.node.create_subscription(JointState, "/joint_states", self._on_joints, JOINT_QOS)
         self.node.create_subscription(String, "/robot_description", self._on_description, description_qos)
         self.node.create_subscription(String, "/coopfab/print_status", self._on_status, 10)
         for side in ("left", "right"):
@@ -198,7 +276,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
                 PoseStamped,
                 DESIRED_TOPIC.format(side=side),
                 lambda msg, side=side: self._on_desired(side, msg),
-                10,
+                DESIRED_QOS,
             )
         self._command_pub = self.node.create_publisher(String, COMMAND_TOPIC, COMMAND_QOS)
         self._list_controllers = self.node.create_client(ListControllers, "/controller_manager/list_controllers")
@@ -213,27 +291,45 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
     def _on_description(self, msg):
         self._robot_description = msg.data
 
-    def _on_joints(self, msg):
-        self._joint_msg = msg
-        now = time.monotonic()
-        velocities = list(msg.velocity)
-        for index, name in enumerate(msg.name):
-            self._seen_joints[name] = now
-            self._pos[name] = float(msg.position[index])
-            if index < len(velocities):
-                self._vel[name] = float(velocities[index])
-
     def _on_status(self, msg):
         self._status.append((time.monotonic(), msg.data))
+        line = msg.data
+        if line.startswith("trace_begin ") or line.startswith("trace_end "):
+            side = _fields(line).get("side")
+            if side in self._trace_open:
+                self._trace_open[side] = line.startswith("trace_begin ")
 
     def _on_desired(self, side, msg):
-        pos = msg.pose.position
-        self._desired[side] = (time.monotonic(), (pos.x, pos.y, pos.z))
+        # Only the print head's trace window. Approach moves do not publish
+        # a desired pose; trace_end closes the window before the next arm.
+        if not self._trace_open.get(side):
+            return
+        desired_stamp = _stamp_sec(msg)
+        matched = self._joints.match(desired_stamp)
+        if matched is None:
+            self._skew_skips[side] += 1
+            return
+        _joint_stamp, pos = matched
+        needed = [f"{side}_{suffix}" for suffix in ARM_JOINT_SUFFIXES]
+        if any(name not in pos for name in needed):
+            self._skew_skips[side] += 1
+            return
+        if desired_stamp < self._last_sample[side] + SAMPLE_PERIOD_SIM_S:
+            return
+        self._last_sample[side] = desired_stamp
+        point = (float(msg.pose.position.x), float(msg.pose.position.y), float(msg.pose.position.z))
+        self._pending.append((side, point, pos))
+
+    def _spin_once(self):
+        # One timeout value so the executor keeps walking the current ready
+        # set. A different timeout builds a new wait, and the queued desired
+        # pose then wins over /joint_states.
+        self._executor.spin_once(timeout_sec=0.05)
 
     def _spin_until(self, predicate, timeout, detail):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+            self._spin_once()
             if predicate():
                 return
         self.fail(detail)
@@ -241,7 +337,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
     def _call(self, client, request, timeout):
         self.assertTrue(client.wait_for_service(timeout_sec=timeout), f"service not available: {client.srv_name}")
         future = client.call_async(request)
-        rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
+        self._executor.spin_until_future_complete(future, timeout_sec=timeout)
         self.assertTrue(future.done() and future.result() is not None, f"service call failed: {client.srv_name}")
         return future.result()
 
@@ -250,7 +346,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         msg.data = text
         for _ in range(5):
             self._command_pub.publish(msg)
-            rclpy.spin_once(self.node, timeout_sec=0.05)
+            self._spin_once()
 
     def _status_lines(self):
         return [line for _stamp, line in self._status]
@@ -268,38 +364,29 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self._spin_until(_seen, timeout, f"no status starting with {prefix!r}; last={self._status_lines()[-6:]}")
         return found["line"]
 
-    def _fk_point(self, side):
+    def _fk_from(self, pos, side):
         link = f"{side}_nozzle_tcp"
         request = GetPositionFK.Request()
         request.header.frame_id = "world"
         request.fk_link_names = [link]
         state = RobotState()
         state.is_diff = False
-        names = list(self._pos.keys())
+        names = list(pos.keys())
         state.joint_state.name = names
-        state.joint_state.position = [float(self._pos[name]) for name in names]
+        state.joint_state.position = [float(pos[name]) for name in names]
         request.robot_state = state
         response = self._call(self._fk, request, 30.0)
         self.assertEqual(response.error_code.val, 1, f"FK failed for {link}")
         pose = response.pose_stamped[0].pose.position
         return (pose.x, pose.y, pose.z)
 
-    def _sample_tracking(self):
-        for side in ("left", "right"):
-            desired = self._desired.get(side)
-            if desired is None:
-                continue
-            stamp, point = desired
-            if stamp <= self._last_sample[side] + 0.15:
-                continue
-            if not any(name.startswith(f"{side}_") for name in self._pos):
-                continue
-            actual = self._fk_point(side)
-            self._errors[side].append(_dist(actual, point))
-            self._last_sample[side] = stamp
+    def _fk_point(self, side):
+        pos, _vel, _seen = self._joints.latest()
+        return self._fk_from(pos, side)
 
     def _peak_vel(self, side):
-        values = [abs(self._vel.get(f"{side}_{suffix}", 0.0)) for suffix in ARM_JOINT_SUFFIXES]
+        _pos, vel, _seen = self._joints.latest()
+        values = [abs(vel.get(f"{side}_{suffix}", 0.0)) for suffix in ARM_JOINT_SUFFIXES]
         return max(values) if values else 0.0
 
     def test_checks_f_through_h(self):
@@ -323,7 +410,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             if not self._list_controllers.service_is_ready():
                 return False
             future = self._list_controllers.call_async(ListControllers.Request())
-            rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
+            self._executor.spin_until_future_complete(future, timeout_sec=5.0)
             if not future.done() or future.result() is None:
                 return False
             states = {controller.name: controller.state for controller in future.result().controller}
@@ -365,12 +452,13 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
 
         def _joints_ready():
             now = time.monotonic()
-            fresh = {name for name, stamp in self._seen_joints.items() if now - stamp <= JOINT_FRESH_S}
+            _pos, _vel, seen = self._joints.latest()
+            fresh = {name for name, stamp in seen.items() if now - stamp <= JOINT_FRESH_S}
             needed = [f"{side}_{suffix}" for side in ("left", "right") for suffix in ARM_JOINT_SUFFIXES]
             needed += ["left_gripper_joint", "right_gripper_joint"]
             return all(name in fresh for name in needed)
 
-        self._spin_until(_joints_ready, 30.0, f"prefixed joint states missing: {sorted(self._seen_joints)}")
+        self._spin_until(_joints_ready, 30.0, "prefixed joint states missing")
         _write_log("check_f.log", f"Check F: pass plugins={plugins}")
 
     def _check_g_toolpath(self):
@@ -378,14 +466,17 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         end = time.monotonic() + 240.0
         saw_done = False
         while time.monotonic() < end:
-            rclpy.spin_once(self.node, timeout_sec=0.05)
+            self._spin_once()
             if any(line.startswith("G done") for line in self._status_lines()):
-                # Keep sampling until the done line, then one last pass.
-                self._sample_tracking()
                 saw_done = True
                 break
-            self._sample_tracking()
         self.assertTrue(saw_done, f"print head did not finish the toolpath: {self._status_lines()[-8:]}")
+        # trace_end is published on the same status topic before G done, so
+        # the window is already closed. Score the pairs captured inside it.
+        # Copy first: FK service calls spin this node.
+        for side, point, pos in list(self._pending):
+            actual = self._fk_from(pos, side)
+            self._errors[side].append(_dist(actual, point))
         begins = [_fields(line) for line in self._status_lines() if line.startswith("trace_begin ")]
         self.assertGreaterEqual(len(begins), 2, f"expected two toolpaths, got {self._status_lines()}")
         for fields in begins[:2]:
@@ -401,12 +492,18 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         for side in ("left", "right"):
             samples = self._errors[side]
             if len(samples) < 5:
-                lines.append(f"side={side} samples={len(samples)} peak_m=n/a rms_m=n/a")
+                lines.append(
+                    f"side={side} samples={len(samples)} peak_m=n/a rms_m=n/a "
+                    f"skew_skips={self._skew_skips[side]}"
+                )
                 continue
             peak = max(samples)
             rms = math.sqrt(sum(value * value for value in samples) / len(samples))
             measured[side] = (peak, rms, len(samples))
-            lines.append(f"side={side} samples={len(samples)} peak_m={peak:.6f} rms_m={rms:.6f}")
+            lines.append(
+                f"side={side} samples={len(samples)} peak_m={peak:.6f} rms_m={rms:.6f} "
+                f"skew_skips={self._skew_skips[side]}"
+            )
         _write_log("check_g_tracking.log", "\n".join(lines))
         for side in ("left", "right"):
             samples = self._errors[side]
@@ -435,8 +532,6 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self.assertIn(moving, ("left", "right"))
         self.assertTrue(watch.endswith("_joint_trajectory_controller"))
         at_inject = self._fk_point(moving)
-        inject_stamp = _stamp_sec(self._joint_msg) if self._joint_msg is not None else None
-        inject_wall = time.monotonic()
         switched = self._switch_controllers(deactivate=[watch], activate=[])
         self.assertTrue(switched.ok, f"failed to deactivate {watch}: {switched.message}")
 
@@ -446,7 +541,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         quiet_since = None
         deadline = time.monotonic() + STOP_TIMEOUT_S
         while time.monotonic() < deadline:
-            rclpy.spin_once(self.node, timeout_sec=0.05)
+            self._spin_once()
             if _stopped():
                 if quiet_since is None:
                     quiet_since = time.monotonic()
@@ -459,25 +554,27 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             f"{moving} arm velocity did not decay after deactivating {watch}: peak={self._peak_vel(moving):.4f}",
         )
         self.assertGreaterEqual(time.monotonic() - quiet_since, 0.2)
-        stop_stamp = _stamp_sec(self._joint_msg) if self._joint_msg is not None else None
         settled = self._fk_point(moving)
         travel = _dist(at_inject, settled)
         remaining = _dist(settled, end_point)
-        held = {f"{moving}_{suffix}": self._pos.get(f"{moving}_{suffix}", 0.0) for suffix in ARM_JOINT_SUFFIXES}
+        pos, _vel, _seen = self._joints.latest()
+        held = {f"{moving}_{suffix}": pos.get(f"{moving}_{suffix}", 0.0) for suffix in ARM_JOINT_SUFFIXES}
         drift = {name: 0.0 for name in held}
         quiet_end = time.monotonic() + 0.4
         while time.monotonic() < quiet_end:
-            rclpy.spin_once(self.node, timeout_sec=0.05)
+            self._spin_once()
+            pos, _vel, _seen = self._joints.latest()
             for name, value in held.items():
-                drift[name] = max(drift[name], abs(self._pos.get(name, value) - value))
+                drift[name] = max(drift[name], abs(pos.get(name, value) - value))
         for name, value in drift.items():
             self.assertLess(value, 0.03, f"{name} kept moving after the stop (drift {value:.4f} rad)")
         validity_request = GetStateValidity.Request()
         state = RobotState()
         state.is_diff = False
-        names = list(self._pos.keys())
+        pos, _vel, _seen = self._joints.latest()
+        names = list(pos.keys())
         state.joint_state.name = names
-        state.joint_state.position = [float(self._pos[name]) for name in names]
+        state.joint_state.position = [float(pos[name]) for name in names]
         validity_request.robot_state = state
         validity = self._call(self._validity, validity_request, 30.0)
         self.assertTrue(
@@ -487,18 +584,24 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         )
         self.assertGreater(remaining, 0.008, f"{moving} arm reached the toolpath end after the fault")
         self.assertLess(travel, 0.025, f"{moving} arm travelled {travel:.4f} m after the fault was injected")
-        sim_dt = None
-        if inject_stamp is not None and stop_stamp is not None:
-            sim_dt = stop_stamp - inject_stamp
-        wall_dt = time.monotonic() - inject_wall
-        text = (
-            f"Check H injection: deactivate {watch}; "
-            f"time_to_stop_sim_s={sim_dt if sim_dt is not None else 'n/a'}; "
-            f"time_to_stop_wall_s={wall_dt:.3f}; travel_m={travel:.4f}; remaining_m={remaining:.4f}"
-        )
-        _write_log("check_h_stop.log", text)
+        # dt_sim_s is the print head's sim-clock interval from the first
+        # sample where the watched controller is not active (t_fault_sim_s)
+        # to the first sample where peak |velocity| <= 0.05 rad/s
+        # (t_stop_sim_s). The 0.2 s quiet hold above is a separate pass
+        # check and is not part of this number.
         done = self._wait_status("H stopped", 20.0)
         self.assertIn(moving, done)
+        stopped = _fields(done)
+        t_fault = float(stopped["t_fault_sim_s"])
+        t_stop = float(stopped["t_stop_sim_s"])
+        dt_sim = round(t_stop - t_fault, 6)
+        self.assertAlmostEqual(dt_sim, float(stopped["dt_sim_s"]), delta=1e-6)
+        text = (
+            f"Check H injection: deactivate {watch}; "
+            f"dt_sim_s={dt_sim:.6f}; t_fault_sim_s={t_fault:.6f}; t_stop_sim_s={t_stop:.6f}; "
+            f"travel_m={travel:.4f}; remaining_m={remaining:.4f}"
+        )
+        _write_log("check_h_stop.log", text)
 
     def _switch_controllers(self, deactivate, activate):
         request = SwitchController.Request()

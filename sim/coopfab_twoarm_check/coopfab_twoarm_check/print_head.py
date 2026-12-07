@@ -76,6 +76,15 @@ COMMAND_QOS = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
 )
+# Best-effort, same as /joint_states. A reliable depth-10 desired stream
+# published on every trace tick fills the writer while the launch test is
+# taking joint callbacks. Synchronous Fast DDS then blocks this thread in
+# publish(), so this node stops applying /clock and TF.
+DESIRED_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
+)
 VEL_STOP_RAD_S = 0.05
 # Parked-arm fault watch used by check H. The moving arm is the other one.
 H_MOVING = "right"
@@ -140,7 +149,7 @@ class FakePrintHead(Node):
         self._status_pub = self.create_publisher(String, STATUS_TOPIC, 10)
         self._deposit_pub = self.create_publisher(Marker, DEPOSITED_TOPIC, 10)
         self._desired_pubs = {
-            side: self.create_publisher(PoseStamped, DESIRED_TOPIC.format(side=side), 10)
+            side: self.create_publisher(PoseStamped, DESIRED_TOPIC.format(side=side), DESIRED_QOS)
             for side in ("left", "right")
         }
         # Service and action calls from this use_sim_time node never complete.
@@ -212,6 +221,26 @@ class FakePrintHead(Node):
         # Constant timeout so the executor keeps walking the current ready
         # set down to service clients instead of rebuilding it.
         self._executor.spin_once(timeout_sec=0.05)
+
+    def _spin_trace(self):
+        # The trace used to take one callback, then spin_until_future_complete
+        # with a 1 s timeout. That builds a new wait. Waitables are yielded
+        # before subscriptions, and the FollowJointTrajectory client is ready
+        # for the whole line, so the new wait's first callback is that client.
+        # /clock (best effort, depth 1) and the nozzle TF are never taken.
+        # Desired stamps and the measured TCP stay at the toolpath start while
+        # the joint trajectory runs. One clock message later makes the lerp
+        # jump down the line (official run 1: 2.429 s of a 4 s line, 24.3 mm)
+        # and the 0.15 s sampler keeps only the jumps (left 4, right 2).
+        # Timeout 0 walks whatever is already ready. Stop once sim time moves
+        # and a few later entities (joint states, TF) have been taken.
+        before = self.get_clock().now().nanoseconds
+        for _ in range(32):
+            self._executor.spin_once(timeout_sec=0.0)
+            if self.get_clock().now().nanoseconds != before:
+                for _extra in range(8):
+                    self._executor.spin_once(timeout_sec=0.0)
+                return
 
     def _spin(self, seconds):
         end = time.monotonic() + seconds
@@ -354,9 +383,14 @@ class FakePrintHead(Node):
             f"joint states incomplete: {sorted(self._pos)}",
         )
 
-    def _refresh_controllers(self):
+    def _refresh_controllers(self, *, wait=True):
         # Not safe to call while self._executor is already spinning.
-        if self._ctrl_future is not None and not self._ctrl_future.done():
+        # wait=False harvests a response the trace drain already took. It does
+        # not spin (a 1 s timeout would rebuild the wait and skip /clock) and
+        # does not cancel. Cancelling list_controllers while gz is sending the
+        # response aborts controller_manager with "failed to send response:
+        # cannot publish data".
+        if wait and self._ctrl_future is not None and not self._ctrl_future.done():
             self._executor.spin_until_future_complete(self._ctrl_future, timeout_sec=1.0)
             if not self._ctrl_future.done():
                 self._list_controllers.remove_pending_request(self._ctrl_future)
@@ -588,11 +622,20 @@ class FakePrintHead(Node):
         deadline = time.monotonic() + max(180.0, total * 30.0)
         stop_dt = None
         while not result_future.done() or fault_time is not None:
-            self._spin_once()
+            # Approach and park goals do not publish desired poses. Keep their
+            # original spin. The 0 s drain is only for the measured line, where
+            # a rebuilt wait was skipping /clock and TF.
+            if segment is None:
+                self._spin_once()
+                self._refresh_controllers()
+            else:
+                self._spin_trace()
+                self._refresh_controllers(wait=False)
+                # The 0 s drain returns immediately. Yield so gz can publish /clock.
+                time.sleep(0.001)
             if time.monotonic() > deadline:
                 handle.cancel_goal_async()
                 raise RuntimeError(f"{side} trajectory timed out")
-            self._refresh_controllers()
             elapsed = (self.get_clock().now() - start_at).nanoseconds / 1e9
             fraction = 0.0 if elapsed <= 0.0 else min(1.0, elapsed / total)
             if segment is not None:
@@ -617,7 +660,13 @@ class FakePrintHead(Node):
                 watched = self._ctrl_states.get(watch_name)
                 if watched is not None and watched != "active":
                     fault_time = self.get_clock().now()
-                    self._publish(f"H fault seen watch={watch_name} state={watched}")
+                    # t_fault_sim_s is this node's sim clock at the first
+                    # sample where the watched controller is not active.
+                    t_fault = fault_time.nanoseconds / 1e9
+                    self._publish(
+                        f"H fault seen watch={watch_name} state={watched} "
+                        f"t_fault_sim_s={t_fault:.6f}"
+                    )
                     handle.cancel_goal_async()
             if fault_time is not None:
                 if self._peak_vel(side) <= VEL_STOP_RAD_S:
@@ -625,6 +674,8 @@ class FakePrintHead(Node):
                         quiet_since = self.get_clock().now()
                     quiet = (self.get_clock().now() - quiet_since).nanoseconds / 1e9
                     if quiet >= 0.2:
+                        # dt_sim_s ends at the first under-speed sample.
+                        # The 0.2 s confirmation above is not part of it.
                         stop_dt = (quiet_since - fault_time).nanoseconds / 1e9
                         break
                 else:
@@ -637,9 +688,18 @@ class FakePrintHead(Node):
             if result_future.done() and fault_time is None:
                 break
         if fault_watch is not None:
-            if stop_dt is None:
+            if stop_dt is None or fault_time is None or quiet_since is None:
                 raise RuntimeError("H motion finished before the arm fault was injected")
-            self._publish(f"H stopped moving={side} dt_sim_s={stop_dt:.3f}")
+            # Same definition the launch test logs as dt_sim_s: sim clock at
+            # the first inactive controller sample, to sim clock at the first
+            # sample with peak |velocity| <= VEL_STOP_RAD_S.
+            t_fault = round(fault_time.nanoseconds / 1e9, 6)
+            t_stop = round(quiet_since.nanoseconds / 1e9, 6)
+            stop_dt = round(t_stop - t_fault, 6)
+            self._publish(
+                f"H stopped moving={side} dt_sim_s={stop_dt:.6f} "
+                f"t_fault_sim_s={t_fault:.6f} t_stop_sim_s={t_stop:.6f}"
+            )
             return errors
         result = result_future.result()
         status = result.status if result is not None else None
