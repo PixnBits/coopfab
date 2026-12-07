@@ -42,6 +42,9 @@ from visualization_msgs.msg import Marker
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
     AXES,
+    BAND_X,
+    BAND_Y,
+    BAND_Z,
     COMMAND_TOPIC,
     DEPOSITED_TOPIC,
     DESIRED_TOPIC,
@@ -77,6 +80,19 @@ VEL_STOP_RAD_S = 0.05
 # Parked-arm fault watch used by check H. The moving arm is the other one.
 H_MOVING = "right"
 H_FAULT_WATCH = "left"
+# H healthy-arm start. RIGHT_REACH FK z=0.1585 m is 1.5 mm below BAND_Z[0].
+# G/H then took grid seed (0.8, -1.4, 0.91, 0.87, 0.0), FK
+# (0.1745, 0.0099, 0.1612), 1.2 mm above the floor (every right-arm log
+# has "+y asked=0.0281"). Measured H settle from that seed: z=0.1553
+# (run_tests_pin_1) and z=0.1603 (run_tests_1). This is the first existing
+# grid sample whose pinned-macro FK is >=10 mm inside every band face:
+# (0.1969, -0.0131, 0.1909), min face 26.9 mm (y-); +x room 63.1 mm.
+H_RIGHT_START = (0.8, -1.4, 1.3, 0.0, 0.0)
+# Always plan to H_RIGHT_START (do not skip via _near). 0.08 rad is the
+# same arrival gate G uses; the 26.9 mm seed margin absorbs that scatter.
+# Then hold 1 s so /joint_states match the controller hold before the trace.
+H_SETTLE_JOINT_TOL_RAD = 0.08
+H_SETTLE_TIME_S = 1.0
 
 
 def _dist(a, b):
@@ -378,7 +394,7 @@ class FakePrintHead(Node):
         peaks = [abs(self._vel.get(name, 0.0)) for name in arm_joint_names(side)]
         return max(peaks) if peaks else 0.0
 
-    def _plan_to_joints(self, side, goal):
+    def _plan_to_joints(self, side, goal, tolerance=0.08):
         request = GetMotionPlan.Request()
         motion = request.motion_plan_request
         motion.pipeline_id = "ompl"
@@ -405,7 +421,7 @@ class FakePrintHead(Node):
             raise RuntimeError(f"plan to park/start {side} failed (error_code={code})")
         self._stamp_and_send(side, trajectory, deposit=False, segment=None, fault_watch=None)
         self._wait_pred(
-            lambda: self._near(goal, 0.08),
+            lambda: self._near(goal, tolerance),
             40.0,
             f"{side} did not reach the planned joints",
         )
@@ -640,38 +656,74 @@ class FakePrintHead(Node):
             kept.append(joints)
         return kept
 
+    def _h_start_values(self, side):
+        if side != H_MOVING:
+            raise RuntimeError(f"check H moving arm must be {H_MOVING}, got {side}")
+        return H_RIGHT_START
+
     def _trace(self, side, fault_watch):
         other = "right" if side == "left" else "left"
         self._ensure_outside(other)
-        best = None
-        in_band_seeds = 0
-        for values in sample_joint_values(side):
+        if fault_watch is not None:
+            values = self._h_start_values(side)
             seed = self._seed_state(side, values)
-            try:
-                start = self._fk_nozzle(side, seed)
-            except RuntimeError as exc:
-                self._publish(f"seed skipped: {exc}")
-                continue
-            if segment_from(start) is None:
-                continue
-            in_band_seeds += 1
             best = self._line_from_seed(side, seed)
-            if best is not None:
-                break
-            if in_band_seeds >= 8:
-                break
-        if best is None:
-            raise RuntimeError(
-                f"toolpath for {side} did not cover {MIN_LINE_M:.3f} m "
-                f"on any in-band axis ({in_band_seeds} in-band seeds)"
-            )
-        goal = best["seed"]
-        axis = best["axis"]
-        self._publish(f"moving {side} to toolpath start")
-        if not self._near(goal, 0.08):
-            self._plan_to_joints(side, goal)
+            if best is None:
+                start = self._fk_nozzle(side, seed)
+                raise RuntimeError(
+                    f"H start seed for {side} has no in-band line at {start}"
+                )
+            goal = best["seed"]
+            axis = best["axis"]
+            self._publish(f"moving {side} to H start")
+            self._plan_to_joints(side, goal, tolerance=H_SETTLE_JOINT_TOL_RAD)
+            self._spin(H_SETTLE_TIME_S)
+        else:
+            best = None
+            in_band_seeds = 0
+            for values in sample_joint_values(side):
+                seed = self._seed_state(side, values)
+                try:
+                    start = self._fk_nozzle(side, seed)
+                except RuntimeError as exc:
+                    self._publish(f"seed skipped: {exc}")
+                    continue
+                if segment_from(start) is None:
+                    continue
+                in_band_seeds += 1
+                best = self._line_from_seed(side, seed)
+                if best is not None:
+                    break
+                if in_band_seeds >= 8:
+                    break
+            if best is None:
+                raise RuntimeError(
+                    f"toolpath for {side} did not cover {MIN_LINE_M:.3f} m "
+                    f"on any in-band axis ({in_band_seeds} in-band seeds)"
+                )
+            goal = best["seed"]
+            axis = best["axis"]
+            self._publish(f"moving {side} to toolpath start")
+            if not self._near(goal, 0.08):
+                self._plan_to_joints(side, goal)
         arrived = dict(self._pos)
         start = self._fk_nozzle(side, arrived)
+        if fault_watch is not None:
+            margins = (
+                start[0] - BAND_X[0],
+                BAND_X[1] - start[0],
+                start[1] - BAND_Y[0],
+                BAND_Y[1] - start[1],
+                start[2] - BAND_Z[0],
+                BAND_Z[1] - start[2],
+            )
+            self._publish(
+                "H settle "
+                f"side={side} x={start[0]:.4f} y={start[1]:.4f} z={start[2]:.4f} "
+                f"margin_xmin={margins[0]:.4f} margin_xmax={margins[1]:.4f} "
+                f"margin_ymin={margins[2]:.4f} margin_ymax={margins[3]:.4f} "
+                f"margin_zmin={margins[4]:.4f} margin_zmax={margins[5]:.4f}"
+            )
         chosen = segment_from(start, prefer_length=LINE_LENGTH_M, axis=axis)
         if chosen is None:
             raise RuntimeError(f"{side} arrived outside a usable {axis} segment at {start}")
