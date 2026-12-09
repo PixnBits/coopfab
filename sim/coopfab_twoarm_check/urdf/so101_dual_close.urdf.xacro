@@ -19,6 +19,13 @@
     right_base_link  xyz="0  0.15 0" rpy="0 0 0"
     separation       0.30 m along Y
 
+  Mock hardware fixes both bases to world. Gazebo's Bullet Featherstone
+  engine (gz-physics issue 550) cannot load two kinematic trees in one
+  model, and a second world-fixed root is a second tree. For
+  ros2_control_hardware_type:=gazebo the right base is instead fixed to
+  left_base_link at xyz="0 0.30 0", which is the same world pose. No
+  masses or inertias change.
+
   Shared band, world frame, metres. Both gripper_frame_link tips can reach
   it (band centre is about 0.33 m from each base):
     x in [0.16, 0.26]
@@ -26,12 +33,28 @@
     z in [0.16, 0.26]
 
   Real hardware is the xacro arg ros2_control_hardware_type:=real
-  (default mock_components).
+  (default mock_components). Gazebo is ros2_control_hardware_type:=gazebo.
+  The Gazebo system plugin name and the GazeboSimSystem hardware plugin
+  are copied from so_arm101.urdf.xacro and so_arm101.ros2_control.xacro
+  at ros2_so_arm e166df9. simulation_controllers is the ros2_control
+  parameter file the plugin loads (upstream argument name).
+
+  Nozzle TCPs are fixed dummy frames, not a hotend. Each is parented to
+  gripper_frame_link with a placeholder origin of +0.01 m along that
+  frame's +Z (the approach direction: gripper_frame_joint is rpy
+  "0 pi 0" and its origin is mostly -Z in gripper_link, so gripper_frame
+  +Z continues out from the wrist). Inertial matches upstream
+  gripper_frame_link in so_arm101_macro.xacro (mass 1e-9, inertia all
+  zeros). No collision mesh and no invented hotend tensor.
 -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="so101_dual">
   <xacro:arg name="ros2_control_hardware_type" default="mock_components"/>
   <xacro:arg name="left_usb_port" default="/dev/LeRobotFollower"/>
   <xacro:arg name="right_usb_port" default="/dev/LeRobotFollower"/>
+  <xacro:arg
+    name="simulation_controllers"
+    default="$(find coopfab_twoarm_check)/config/ros2_controllers.yaml"/>
+  <xacro:property name="hw_type" value="$(arg ros2_control_hardware_type)"/>
 
   <link name="world"/>
 
@@ -48,16 +71,31 @@
     roll="0"
     pitch="0"
     yaw="0"/>
-  <xacro:so_arm101
-    prefix="right_"
-    color="0.2 0.7 0.85 1.0"
-    parent="world"
-    x="0"
-    y="0.15"
-    z="0"
-    roll="0"
-    pitch="0"
-    yaw="0"/>
+  <!-- Mock: both bases fixed to world. Gazebo: one tree, same world pose. -->
+  <xacro:if value="${hw_type != 'gazebo'}">
+    <xacro:so_arm101
+      prefix="right_"
+      color="0.2 0.7 0.85 1.0"
+      parent="world"
+      x="0"
+      y="0.15"
+      z="0"
+      roll="0"
+      pitch="0"
+      yaw="0"/>
+  </xacro:if>
+  <xacro:if value="${hw_type == 'gazebo'}">
+    <xacro:so_arm101
+      prefix="right_"
+      color="0.2 0.7 0.85 1.0"
+      parent="left_base_link"
+      x="0"
+      y="0.30"
+      z="0"
+      roll="0"
+      pitch="0"
+      yaw="0"/>
+  </xacro:if>
 
   <xacro:so101_ros2_control
     prefix="left_"
@@ -69,4 +107,36 @@
     hardware_name="right_SO_ARM101"
     ros2_control_hardware_type="$(arg ros2_control_hardware_type)"
     usb_port="$(arg right_usb_port)"/>
+
+  <!-- Placeholder nozzle TCP. See the header comment. Offset +0.01 m on gripper_frame +Z. -->
+  <xacro:macro name="so101_nozzle_tcp" params="prefix">
+    <link name="${prefix}nozzle_tcp">
+      <inertial>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <mass value="1e-9"/>
+        <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0"/>
+      </inertial>
+    </link>
+    <joint name="${prefix}nozzle_tcp_joint" type="fixed">
+      <origin xyz="0 0 0.01" rpy="0 0 0"/>
+      <parent link="${prefix}gripper_frame_link"/>
+      <child link="${prefix}nozzle_tcp"/>
+    </joint>
+  </xacro:macro>
+  <xacro:so101_nozzle_tcp prefix="left_"/>
+  <xacro:so101_nozzle_tcp prefix="right_"/>
+
+  <xacro:if value="${hw_type == 'gazebo'}">
+    <gazebo>
+      <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+        <parameters>$(arg simulation_controllers)</parameters>
+        <!-- Default 0.1 corrects ~10% of position error per 50 Hz cycle.
+             0.5 is a sim tracking tune of that plugin parameter. -->
+        <position_proportional_gain>0.5</position_proportional_gain>
+        <ros>
+          <remapping>/controller_manager/robot_description:=/robot_description</remapping>
+        </ros>
+      </plugin>
+    </gazebo>
+  </xacro:if>
 </robot>
