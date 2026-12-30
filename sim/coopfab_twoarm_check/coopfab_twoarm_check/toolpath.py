@@ -36,6 +36,13 @@ MIN_LINE_M = 0.015
 PRINT_SPEED_M_S = 0.01
 # End the segment this far inside the band face so the command stays in-band.
 BAND_MARGIN_M = 0.002
+# The first in-band seed is 1.2 mm above BAND_Z[0]. Lift, elbow, and wrist
+# flex move the nozzle by 0.5895 m/rad together, so the arm has to stop
+# inside this of the seed or the nozzle can cross the floor. ±0.02 rad,
+# the planner box, reaches about z = 0.149.
+ARRIVE_JOINT_TOL_RAD = 0.001
+# Extra time on the exact-seed point so the last segment is not a jump.
+APPROACH_GOAL_TAIL_S = 0.2
 
 DEPOSITED_TOPIC = "/coopfab/deposited_path"
 STATUS_TOPIC = "/coopfab/print_status"
@@ -171,6 +178,38 @@ def dist_to_segment(point, start, end):
 
 def math_dist(a, b):
     return sum((a[i] - b[i]) ** 2 for i in range(3)) ** 0.5
+
+
+def g_wait_outcome(status_lines, print_head_exited):
+    """Return ``done``, ``dead``, or ``wait`` for check G.
+
+    A dead print head will not publish ``G done``. Callers stop on
+    ``dead`` instead of sitting out the toolpath timeout.
+    """
+    if any(line.startswith("G done") for line in status_lines):
+        return "done"
+    if print_head_exited:
+        return "dead"
+    return "wait"
+
+
+def with_exact_joint_goal(points, goal_positions, extra_s=APPROACH_GOAL_TAIL_S):
+    """Return approach samples whose last point is the requested joints.
+
+    ``points`` is a list of ``(positions, time_from_start_s)``. MoveIt's
+    joint goal is a box. The controller follows the last sample, so a
+    sample inside that box is not the seed. Append the seed ``extra_s``
+    later when the plan did not already end on it.
+    """
+    if not points:
+        raise ValueError("approach trajectory has no points")
+    goal = tuple(float(value) for value in goal_positions)
+    last_pos, last_t = points[-1][0], points[-1][1]
+    if len(last_pos) != len(goal):
+        raise ValueError("goal size does not match the trajectory")
+    if all(abs(have - want) <= 1e-9 for have, want in zip(last_pos, goal)):
+        return list(points)
+    return list(points) + [(goal, float(last_t) + float(extra_s))]
 
 
 def solve3(matrix, target):
