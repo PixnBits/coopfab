@@ -17,6 +17,7 @@ setup(
         (os.path.join("share", package_name, "launch"), glob("launch/*launch.py")),
         (os.path.join("share", package_name, "urdf"), glob("urdf/*")),
         (os.path.join("share", package_name, "config"), glob("config/*")),
+        (os.path.join("share", package_name, "parts"), glob("parts/*")),
         (os.path.join("share", package_name, "worlds"), glob("worlds/*")),
     ],
     install_requires=["setuptools"],

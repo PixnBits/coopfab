@@ -15,8 +15,11 @@ arm's joint_trajectory_controller makes this node cancel the moving
 arm's FollowJointTrajectory goal. Commanded motion then stops.
 """
 
+import json
 import math
 import os
+import signal
+import subprocess
 import time
 import traceback
 
@@ -24,21 +27,39 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory
-from controller_manager_msgs.srv import ListControllers
+from controller_manager_msgs.srv import ListControllers, SwitchController
 from geometry_msgs.msg import Point, Pose, PoseStamped
-from moveit_msgs.msg import Constraints, JointConstraint, RobotState
-from moveit_msgs.srv import GetMotionPlan, GetPositionFK, GetStateValidity
+from moveit_msgs.msg import CollisionObject, Constraints, JointConstraint, PlanningScene, RobotState
+from moveit_msgs.srv import ApplyPlanningScene, GetMotionPlan, GetPositionFK, GetStateValidity
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from shape_msgs.msg import SolidPrimitive
+from std_msgs.msg import Float64, String
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from visualization_msgs.msg import Marker
 
+from coopfab_twoarm_check.cm_client import switch_idempotent
+from coopfab_twoarm_check.loop import (
+    build_manifest,
+    build_report,
+    build_unreachable_report,
+    compare_paths,
+    extrusion_layers,
+    filament_rate_m_s,
+    layer_box,
+    parse_gcode,
+    read_commit,
+    rejection_detail_motions,
+    slice_stl,
+    surface_box,
+    world_layers,
+    world_motions,
+)
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
     ARRIVE_JOINT_TOL_RAD,
@@ -139,6 +160,9 @@ class FakePrintHead(Node):
         self._pos = {}
         self._vel = {}
         self._command = ""
+        self._count_loop_goals = False
+        self._loop_goals = 0
+        self._loop_object_ids = []
         self._ctrl_states = {}
         self._ctrl_future = None
         self._ctrl_next_send = 0.0
@@ -154,6 +178,8 @@ class FakePrintHead(Node):
             side: self.create_publisher(PoseStamped, DESIRED_TOPIC.format(side=side), DESIRED_QOS)
             for side in ("left", "right")
         }
+        self._rate_pub = self.create_publisher(Float64, "/coopfab/commanded_extrusion_rate", 10)
+        self._speed_pub = self.create_publisher(Float64, "/coopfab/commanded_tcp_speed", 10)
         # Service and action calls from this use_sim_time node never complete.
         # The test node (system time) can call the same servers. Query them
         # from a node that does not follow /clock. Trajectory stamps still
@@ -169,6 +195,10 @@ class FakePrintHead(Node):
         self._list_controllers = self._ctrl_node.create_client(
             ListControllers, "/controller_manager/list_controllers"
         )
+        self._switch_controllers = self._ctrl_node.create_client(
+            SwitchController, "/controller_manager/switch_controller"
+        )
+        self._scene_client = self._ctrl_node.create_client(ApplyPlanningScene, "/apply_planning_scene")
         self._actions = {
             side: ActionClient(
                 self._ctrl_node,
@@ -551,11 +581,13 @@ class FakePrintHead(Node):
             columns.append(tuple((point[index] - current[index]) / actual_eps for index in range(3)))
         return min_norm_dq(columns, delta)
 
-    def _jacobian_line(self, side, start, end, seed):
+    def _jacobian_line(self, side, start, end, seed, hold_m=0.0015, progress_m=0.0005):
         """Walk the nozzle along the segment. Stop when a step leaves the line.
 
         Knots are 2 mm apart. A step is kept when the TCP stays within 4 mm
         of the segment, inside the band, and closer to the end.
+        ``hold_m`` and ``progress_m`` keep the check G defaults. The CAD
+        loop passes a tighter pair so a 0.2 mm layer step is not skipped.
         """
         length = _dist(start, end)
         steps = max(1, int(math.ceil(length / 0.002)))
@@ -568,7 +600,7 @@ class FakePrintHead(Node):
             current = self._fk_nozzle(side, joints)
             delta = tuple(target[index_xyz] - current[index_xyz] for index_xyz in range(3))
             if (
-                _dist(current, target) <= 0.0015
+                _dist(current, target) <= hold_m
                 and dist_to_segment(current, start, end) <= 0.004
                 and in_band(current)
             ):
@@ -585,7 +617,7 @@ class FakePrintHead(Node):
             actual = self._fk_nozzle(side, trial)
             if not in_band(actual) or dist_to_segment(actual, start, end) > 0.004:
                 break
-            if _dist(actual, end) > _dist(achieved, end) - 0.0005:
+            if _dist(actual, end) > _dist(achieved, end) - progress_m:
                 break
             joints = trial
             samples.append(dict(joints))
@@ -648,6 +680,8 @@ class FakePrintHead(Node):
         return retimed
 
     def _stamp_and_send(self, side, trajectory, deposit, segment, fault_watch):
+        if self._count_loop_goals:
+            self._loop_goals += 1
         client = self._actions[side]
         goal = FollowJointTrajectory.Goal()
         goal.trajectory = trajectory
@@ -877,9 +911,451 @@ class FakePrintHead(Node):
                 f"trace_end side={side} samples={len(errors)} peak_m={peak:.6f} rms_m={rms:.6f}"
             )
 
+    def _share(self, *parts):
+        from ament_index_python.packages import get_package_share_directory
+
+        return os.path.join(get_package_share_directory("coopfab_twoarm_check"), *parts)
+
+    def _loop_stl(self, mode):
+        if mode == "j":
+            return self._share("parts", "unreachable_plate.stl")
+        override = os.environ.get("COOPFAB_LOOP_STL", "").strip()
+        if override:
+            return override
+        return self._share("parts", "test_plate.stl")
+
+    def _loop_dir(self, mode):
+        override = os.environ.get("COOPFAB_LOOP_REPORT_DIR", "").strip()
+        if override and os.environ.get("COOPFAB_LOOP_ONLY") == "1":
+            return override
+        # A fresh container reuses the same pid, and the bag dir lives on the
+        # mounted artifacts tree. ros2 bag record refuses an existing folder.
+        token = f"{time.strftime('%Y%m%dT%H%M%S')}_{os.getpid()}_{time.monotonic_ns()}"
+        return os.path.join(REPO, "artifacts", f"loop_{mode}_{token}")
+
+    def _write_json(self, path, document):
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+
+    def _write_loop_files(self, report_dir, document, stl, version, settings_sha, commit, result):
+        report_path = os.path.join(report_dir, "report.json")
+        self._write_json(report_path, document)
+        manifest = build_manifest(
+            stl,
+            version,
+            settings_sha,
+            commit,
+            result,
+            "report.json",
+            getattr(self, "_loop_bag_dir", None),
+        )
+        self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
+        return report_path
+
+    def _qos_block(self, reliability, durability, depth):
+        return [
+            "  history: keep_last",
+            f"  depth: {depth}",
+            f"  reliability: {reliability}",
+            f"  durability: {durability}",
+            "  deadline:",
+            "    sec: 0",
+            "    nsec: 0",
+            "  lifespan:",
+            "    sec: 0",
+            "    nsec: 0",
+            "  liveliness: system_default",
+            "  liveliness_lease_duration:",
+            "    sec: 0",
+            "    nsec: 0",
+            "  avoid_ros_namespace_conventions: false",
+        ]
+
+    def _start_loop_bag(self, report_dir):
+        bag_dir = os.path.join(report_dir, "bag")
+        qos_path = os.path.join(report_dir, "bag_qos.yaml")
+        lines = ["/joint_states:"]
+        lines += self._qos_block("best_effort", "volatile", 100)
+        lines.append("/clock:")
+        lines += self._qos_block("best_effort", "volatile", 100)
+        for topic in (
+            "/coopfab/deposited_path",
+            "/coopfab/commanded_extrusion_rate",
+            "/coopfab/commanded_tcp_speed",
+            "/coopfab/print_status",
+        ):
+            lines.append(f"{topic}:")
+            lines += self._qos_block("reliable", "volatile", 50)
+        # MoveIt offers this topic as volatile. Transient-local records nothing.
+        lines.append("/monitored_planning_scene:")
+        lines += self._qos_block("reliable", "volatile", 10)
+        lines.append("")
+        with open(qos_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines))
+        log_path = os.path.join(report_dir, "bag_record.log")
+        self._loop_bag_log = open(log_path, "w", encoding="utf-8")
+        self._loop_bag_dir = bag_dir
+        self._loop_bag = subprocess.Popen(
+            [
+                "ros2",
+                "bag",
+                "record",
+                "-s",
+                "mcap",
+                "-o",
+                bag_dir,
+                "--qos-profile-overrides-path",
+                qos_path,
+                "/joint_states",
+                "/clock",
+                "/coopfab/deposited_path",
+                "/coopfab/commanded_extrusion_rate",
+                "/coopfab/commanded_tcp_speed",
+                "/coopfab/print_status",
+                "/monitored_planning_scene",
+            ],
+            stdout=self._loop_bag_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        time.sleep(0.5)
+        if self._loop_bag.poll() is not None:
+            raise RuntimeError(f"ros2 bag record exited early, see {log_path}")
+
+    def _stop_loop_bag(self):
+        proc = getattr(self, "_loop_bag", None)
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+        log = getattr(self, "_loop_bag_log", None)
+        if log is not None:
+            log.close()
+            self._loop_bag_log = None
+        self._loop_bag = None
+
+    def _loop_seed(self):
+        """First left seed that can trace an in-band line. No motion."""
+        for values in sample_joint_values("left"):
+            seed = self._seed_state("left", values)
+            try:
+                best = self._line_from_seed("left", seed)
+            except RuntimeError as exc:
+                self._publish(f"loop seed skipped: {exc}")
+                continue
+            if best is not None:
+                return seed
+        return None
+
+    def _preview_leg(self, joints, cursor, target):
+        if _dist(cursor, target) <= 0.0003:
+            return joints, cursor, True
+        samples, achieved = self._jacobian_line(
+            "left",
+            cursor,
+            target,
+            joints,
+            hold_m=0.0002,
+            progress_m=0.00005,
+        )
+        if not samples or _dist(achieved, target) > 0.0015:
+            return joints, achieved, False
+        return dict(samples[-1]), achieved, True
+
+    def _preflight_motions(self, motions):
+        joints = self._loop_seed()
+        if joints is None:
+            return "no_seed"
+        self._cad_seed = joints
+        cursor = self._fk_nozzle("left", joints)
+        for motion in motions:
+            for target in (motion["start"], motion["end"]):
+                joints, cursor, ok = self._preview_leg(joints, cursor, target)
+                if not ok:
+                    return "jacobian"
+        return None
+
+    def _activate_left(self):
+        def _spin(future, timeout):
+            self._executor.spin_until_future_complete(future, timeout_sec=timeout)
+
+        response = switch_idempotent(
+            _spin,
+            self._list_controllers,
+            self._switch_controllers,
+            [],
+            ["left_joint_trajectory_controller"],
+            30.0,
+        )
+        if not response.ok:
+            raise RuntimeError(f"left trajectory controller did not activate: {response.message}")
+        self._publish("loop_controller left_joint_trajectory_controller=active")
+
+    def _add_box(self, object_id, size, center):
+        primitive = SolidPrimitive()
+        primitive.type = SolidPrimitive.BOX
+        primitive.dimensions = [float(value) for value in size]
+        pose = Pose()
+        pose.position.x = float(center[0])
+        pose.position.y = float(center[1])
+        pose.position.z = float(center[2])
+        pose.orientation.w = 1.0
+        item = CollisionObject()
+        item.header.frame_id = "world"
+        item.id = object_id
+        item.primitives = [primitive]
+        item.primitive_poses = [pose]
+        item.operation = CollisionObject.ADD
+        scene = PlanningScene()
+        scene.is_diff = True
+        scene.world.collision_objects = [item]
+        request = ApplyPlanningScene.Request()
+        request.scene = scene
+        response = self._call(self._scene_client, request, 30.0)
+        if not response.success:
+            raise RuntimeError(f"planning scene rejected {object_id}")
+        self._loop_object_ids.append(object_id)
+        self._publish(f"scene_object id={object_id}")
+
+    def _remove_loop_objects(self):
+        """Drop collision objects from the previous loop before planning again."""
+        ids = list(self._loop_object_ids)
+        self._loop_object_ids = []
+        if not ids:
+            return
+        objects = []
+        for object_id in ids:
+            item = CollisionObject()
+            item.header.frame_id = "world"
+            item.id = object_id
+            item.operation = CollisionObject.REMOVE
+            objects.append(item)
+        scene = PlanningScene()
+        scene.is_diff = True
+        scene.world.collision_objects = objects
+        request = ApplyPlanningScene.Request()
+        request.scene = scene
+        response = self._call(self._scene_client, request, 30.0)
+        if not response.success:
+            raise RuntimeError("planning scene did not remove the previous loop objects")
+
+    def _clear_deposit(self):
+        self._deposit_points = []
+        self._marker.action = Marker.DELETEALL
+        self._marker.points = []
+        self._marker.header.stamp = self.get_clock().now().to_msg()
+        self._deposit_pub.publish(self._marker)
+        self._marker.action = Marker.ADD
+
+    def _publish_loop_rates(self, extrude):
+        speed = Float64()
+        speed.data = float(PRINT_SPEED_M_S)
+        rate = Float64()
+        rate.data = float(filament_rate_m_s()) if extrude else 0.0
+        self._speed_pub.publish(speed)
+        self._rate_pub.publish(rate)
+
+    def _execute_leg(self, target, deposit):
+        cursor = self._fk_nozzle("left", self._pos)
+        if _dist(cursor, target) <= 0.0003:
+            return
+        samples, achieved = self._jacobian_line(
+            "left",
+            cursor,
+            target,
+            dict(self._pos),
+            hold_m=0.0002,
+            progress_m=0.00005,
+        )
+        if len(samples) < 2 or _dist(achieved, target) > 0.0015:
+            short = _dist(achieved, target)
+            raise RuntimeError(f"loop leg stopped {short:.4f} m short of {target}")
+        trajectory = self._joints_trajectory("left", samples)
+        duration = max(_dist(cursor, achieved) / PRINT_SPEED_M_S, 0.4)
+        self._retime(trajectory, duration)
+        self._stamp_and_send(
+            "left",
+            trajectory,
+            deposit=deposit,
+            segment=(cursor, achieved),
+            fault_watch=None,
+        )
+
+    def _execute_motions(self, motions, layers, fault, mode):
+        self._remove_loop_objects()
+        self._activate_left()
+        self._ensure_outside("right")
+        seed = getattr(self, "_cad_seed", None)
+        if seed is None:
+            raise RuntimeError("print seed disappeared after the preflight")
+        goal = {name: seed[name] for name in arm_joint_names("left")}
+        self._publish("loop_approach side=left")
+        self._plan_to_joints("left", goal)
+        self._clear_deposit()
+        size, center = surface_box(layers)
+        self._add_box(f"placeholder_build_surface_{mode}", size, center)
+        layer_id = 0
+        extruded = []
+        last_z = None
+        for motion in motions:
+            z_m = round(motion["end"][2], 5)
+            if extruded and last_z is not None and abs(z_m - last_z) > 5e-5:
+                size, center = layer_box(extruded)
+                self._add_box(f"deposited_layer_{mode}_{layer_id}", size, center)
+                layer_id += 1
+                extruded = []
+            if _dist(self._fk_nozzle("left", self._pos), motion["start"]) > 0.0003:
+                self._publish_loop_rates(False)
+                self._execute_leg(motion["start"], deposit=False)
+            depositing = bool(motion["extrude"]) and fault is None
+            self._publish_loop_rates(depositing)
+            self._execute_leg(motion["end"], deposit=depositing)
+            if motion["extrude"]:
+                last_z = z_m
+                if depositing:
+                    extruded.append(motion["start"])
+                    extruded.append(motion["end"])
+        if extruded:
+            size, center = layer_box(extruded)
+            self._add_box(f"deposited_layer_{mode}_{layer_id}", size, center)
+        return [(point.x, point.y, point.z) for point in self._deposit_points]
+
+    def _cad_prepare_and_run(self, mode, fault, report_dir):
+        stl = self._loop_stl(mode)
+        gcode_path = os.path.join(report_dir, "part.gcode")
+        version, settings_sha, _gcode, _command = slice_stl(
+            stl,
+            self._share("config", "slic3r.ini"),
+            self._share("config", "empty.gcode"),
+            self._share("config", "empty.gcode"),
+            gcode_path,
+        )
+        with open(gcode_path, encoding="utf-8", errors="replace") as handle:
+            gcode = handle.read()
+        segments = parse_gcode(gcode)
+        motions = world_motions(segments)
+        layers = world_layers(extrusion_layers(segments))
+        commit = read_commit(REPO)
+        detail = rejection_detail_motions(motions)
+        if detail is None:
+            detail = self._preflight_motions(motions)
+        if detail is not None:
+            document = build_unreachable_report(detail)
+            report_path = self._write_loop_files(
+                report_dir, document, stl, version, settings_sha, commit, "rejected"
+            )
+            return {
+                "rejected": True,
+                "detail": detail,
+                "report": report_path,
+                "passed": False,
+                "layers": 0,
+                "fault": "none",
+                "peak": None,
+            }
+        self._count_loop_goals = True
+        measured = self._execute_motions(motions, layers, fault, mode)
+        comparison = compare_paths(layers, measured)
+        document = build_report(comparison, layers, fault)
+        result = "pass" if document["pass"] else "fail"
+        report_path = self._write_loop_files(
+            report_dir, document, stl, version, settings_sha, commit, result
+        )
+        return {
+            "rejected": False,
+            "detail": document["reason"] or "none",
+            "report": report_path,
+            "passed": document["pass"],
+            "layers": len(layers),
+            "fault": fault or "none",
+            "peak": comparison["peak_m"],
+        }
+
+    def _finish_cad_status(self, label, outcome):
+        goals = self._loop_goals
+        report = outcome["report"]
+        if outcome["rejected"]:
+            self._publish(
+                f"{label} rejected reason=unreachable detail={outcome['detail']} "
+                f"goals={goals} report={report}"
+            )
+            return
+        passed = "true" if outcome["passed"] else "false"
+        peak = outcome["peak"]
+        peak_text = "na" if peak is None else f"{peak:.6f}"
+        self._publish(
+            f"{label} done pass={passed} fault={outcome['fault']} goals={goals} "
+            f"layers={outcome['layers']} peak_m={peak_text} report={report}"
+        )
+
+    def _run_cad_loop(self, mode):
+        """Slice, reject or print, then write the geometric-check report.
+
+        ``mode`` is ``i`` (pass), ``j`` (unreachable, no motion), or ``k``
+        (dropped extrusion rate, report fails). Check G and H do not call this.
+        """
+        labels = {"i": "I", "j": "J", "k": "K"}
+        if mode not in labels:
+            raise RuntimeError(f"unknown loop mode {mode}")
+        label = labels[mode]
+        fault = "dropped_extrusion_rate" if mode == "k" else None
+        report_dir = self._loop_dir(mode)
+        os.makedirs(report_dir, exist_ok=True)
+        self._loop_goals = 0
+        self._count_loop_goals = False
+        self._loop_bag = None
+        self._cad_seed = None
+        try:
+            self._start_loop_bag(report_dir)
+            self._spin(0.3)
+            outcome = self._cad_prepare_and_run(mode, fault, report_dir)
+            # Close the bag before the status line. The launch test reads
+            # the bag as soon as that line arrives.
+            self._stop_loop_bag()
+            self._finish_cad_status(label, outcome)
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = os.path.join(report_dir, "report.json")
+            if not os.path.isfile(report_path):
+                self._write_json(report_path, build_unreachable_report("error"))
+            self._stop_loop_bag()
+            detail = "error"
+            if self._loop_goals == 0:
+                self._publish(
+                    f"{label} rejected reason=unreachable detail={detail} "
+                    f"goals=0 report={report_path}"
+                )
+            else:
+                self._publish(
+                    f"{label} done pass=false fault={fault or 'none'} "
+                    f"goals={self._loop_goals} layers=0 peak_m=na report={report_path}"
+                )
+            self._publish(f"loop error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._stop_loop_bag()
+
     def run(self):
         self._wait_ready()
         self._publish("ready")
+        if os.environ.get("COOPFAB_LOOP_ONLY") == "1":
+            self._run_cad_loop(os.environ.get("COOPFAB_LOOP_MODE", "i"))
+            return
         self._wait_command("start_g", 240.0)
         self._trace("left", fault_watch=None)
         self._ensure_outside("left")
@@ -893,8 +1369,15 @@ class FakePrintHead(Node):
         self._ensure_outside(H_FAULT_WATCH)
         self._trace(H_MOVING, fault_watch=H_FAULT_WATCH)
         self._publish("idle")
+        handled = None
         while rclpy.ok():
             self._spin_once()
+            command = self._command
+            if not command or command == handled:
+                continue
+            handled = command
+            if command in ("start_i", "start_j", "start_k"):
+                self._run_cad_loop(command[-1])
 
 
 def main(args=None):

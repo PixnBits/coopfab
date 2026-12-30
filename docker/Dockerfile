@@ -195,6 +195,18 @@ grep -a -F -q "$marker" /opt/ros/jazzy/lib/librmw_fastrtps_shared_cpp.so
 rm -rf /tmp/rmw_fastrtps /tmp/rmw_ws /tmp/issue4-rmw.patch
 EOF
 
+# Ubuntu noble universe slic3r, pinned by the dpkg version. It is not in
+# the ROS snapshot and it is not fetched from an external CDN. The test
+# run stays --network none; this package is installed only at image build.
+RUN <<'EOF'
+set -eux
+apt-get update
+apt-get install -y --no-install-recommends slic3r=1.3.0+dfsg1-5build6
+test "$(dpkg-query -W -f '${Version}' slic3r)" = "1.3.0+dfsg1-5build6"
+slic3r --version
+rm -rf /var/lib/apt/lists/*
+EOF
+
 RUN mkdir -m 777 /ws
 
 WORKDIR /ws

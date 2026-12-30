@@ -10,8 +10,10 @@ with position_proportional_gain 0.5 at the 50 Hz controller update).
 It is not a hardware repeatability spec.
 """
 
+import json
 import math
 import os
+import re
 import signal
 import subprocess
 import time
@@ -410,6 +412,9 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         finally:
             self._stop_bag()
         self._check_bag_and_gitignore()
+        self._check_i_loop()
+        self._check_j_reject()
+        self._check_k_fault()
 
     def _check_f_gazebo_hardware_and_joints(self):
         self._spin_until(
@@ -551,6 +556,18 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
                 f"{side} RMS Cartesian error {rms:.4f} m exceeds the sim budget "
                 f"{SIM_TRACKING_RMS_BUDGET_M:.4f} m",
             )
+        arrival = {}
+        for fields in begins[:2]:
+            side = fields.get("side")
+            if side in ("left", "right") and side not in arrival:
+                arrival[side] = fields.get("z0", "na")
+        _write_log(
+            "check_g_arrival.log",
+            "Check G: pass left_z0={left} right_z0={right}".format(
+                left=arrival.get("left", "na"),
+                right=arrival.get("right", "na"),
+            ),
+        )
 
     def _check_h_arm_fault(self):
         self._publish_command("start_h")
@@ -632,6 +649,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             f"travel_m={travel:.4f}; remaining_m={remaining:.4f}"
         )
         _write_log("check_h_stop.log", text)
+        _write_log("check_h_result.log", "Check H: pass")
 
     def _switch_controllers(self, deactivate, activate):
         try:
@@ -788,3 +806,112 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         for line in status.stdout.splitlines():
             self.assertNotIn("artifacts", line, f"git status shows artifacts: {line}")
             self.assertNotIn(bag_name, line, f"bag shows up in git status: {line}")
+
+    def _assert_geometric_report(self, path, passed, fault):
+        self.assertTrue(os.path.isfile(path), path)
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        self.assertEqual(document.get("check_kind"), "simulated_geometric_check")
+        self.assertIs(document.get("camera_inspection"), False)
+        self.assertEqual(document.get("tolerance", {}).get("label"), "sim-derived")
+        self.assertIs(document.get("pass"), passed)
+        self.assertEqual(document.get("fault"), fault)
+        return document
+
+    def _assert_loop_manifest(self, report_path, result):
+        manifest_path = os.path.join(os.path.dirname(report_path), "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertEqual(manifest.get("slicer"), "slic3r")
+        self.assertEqual(manifest.get("slicer_version"), "1.3.0+dfsg1-5build6")
+        self.assertRegex(manifest.get("input_sha256", ""), r"^[0-9a-f]{64}$")
+        self.assertRegex(manifest.get("slicer_settings_sha256", ""), r"^[0-9a-f]{64}$")
+        self.assertRegex(manifest.get("commit", ""), r"^[0-9a-f]{40}$")
+        commit_file = os.path.join(ARTIFACTS, "COMMIT")
+        if os.path.isfile(commit_file):
+            with open(commit_file, encoding="utf-8") as handle:
+                expected = handle.read().strip()
+            self.assertEqual(manifest["commit"], expected)
+        env_commit = os.environ.get("COOPFAB_COMMIT", "").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", env_commit):
+            self.assertEqual(manifest["commit"], env_commit)
+        self.assertEqual(manifest.get("result"), result)
+        bag = manifest.get("bag")
+        self.assertIsInstance(bag, str)
+        self.assertTrue(bag)
+
+    def _assert_loop_bag(self, report_dir):
+        bag_dir = os.path.join(report_dir, "bag")
+        metadata = os.path.join(bag_dir, "metadata.yaml")
+        self.assertTrue(os.path.isfile(metadata), f"loop bag metadata missing under {bag_dir}")
+        info = subprocess.run(
+            ["ros2", "bag", "info", bag_dir],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(info.returncode, 0, f"loop bag info failed: {info.stderr}")
+        with open(metadata, encoding="utf-8") as handle:
+            counts = _topic_message_counts(handle.read())
+        for topic in (
+            "/joint_states",
+            "/coopfab/deposited_path",
+            "/coopfab/commanded_extrusion_rate",
+            "/coopfab/commanded_tcp_speed",
+            "/monitored_planning_scene",
+        ):
+            self.assertGreater(counts.get(topic, 0), 0, f"{topic} message_count is {counts.get(topic)}")
+
+    def _check_i_loop(self):
+        self._publish_command("start_i")
+        line = self._wait_status("I done", 300.0)
+        fields = _fields(line)
+        self.assertEqual(fields.get("pass"), "true", line)
+        self.assertGreaterEqual(int(fields.get("layers", "0")), 2, line)
+        self.assertGreater(int(fields.get("goals", "0")), 0, line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertGreaterEqual(document.get("layers", 0), 2)
+        self._assert_loop_manifest(report_path, "pass")
+        self._assert_loop_bag(os.path.dirname(report_path))
+        status = self._status_lines()
+        self.assertIn("scene_object id=placeholder_build_surface_i", status)
+        self.assertIn("scene_object id=deposited_layer_i_0", status)
+        self.assertIn("scene_object id=deposited_layer_i_1", status)
+        _write_log("check_i.log", f"Check I: pass {line}")
+
+    def _check_j_reject(self):
+        self._publish_command("start_j")
+        line = self._wait_status("J rejected", 180.0)
+        fields = _fields(line)
+        self.assertEqual(fields.get("reason"), "unreachable", line)
+        self.assertEqual(fields.get("detail"), "out_of_bounds", line)
+        self.assertEqual(fields.get("goals"), "0", line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=False, fault=None)
+        self.assertEqual(document.get("reason"), "unreachable")
+        self.assertEqual(document.get("detail"), "out_of_bounds")
+        self.assertEqual(document.get("layers"), 0)
+        self._assert_loop_manifest(report_path, "rejected")
+        _write_log("check_j.log", f"Check J: pass {line}")
+
+    def _check_k_fault(self):
+        before = len(self._status)
+        self._publish_command("start_k")
+        line = self._wait_status("K done", 300.0)
+        fields = _fields(line)
+        self.assertEqual(fields.get("pass"), "false", line)
+        self.assertEqual(fields.get("fault"), "dropped_extrusion_rate", line)
+        self.assertGreater(int(fields.get("goals", "0")), 0, line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=False, fault="dropped_extrusion_rate")
+        self.assertEqual(document.get("reason"), "no_deposited_path")
+        self.assertEqual(document.get("commanded_extrusion_rate_m_s"), 0.0)
+        self._assert_loop_manifest(report_path, "fail")
+        k_lines = [text for _stamp, text in list(self._status)[before:]]
+        self.assertIn("scene_object id=placeholder_build_surface_k", k_lines)
+        self.assertFalse(
+            any(text.startswith("scene_object id=deposited_layer_k") for text in k_lines),
+            k_lines,
+        )
+        _write_log("check_k.log", f"Check K: pass {line}")
