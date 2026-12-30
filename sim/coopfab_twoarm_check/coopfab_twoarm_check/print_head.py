@@ -705,10 +705,20 @@ class FakePrintHead(Node):
             joint.weight = 1.0
             constraints.joint_constraints.append(joint)
         motion.goal_constraints = [constraints]
-        response = self._call(self._plan_client, request, 60.0)
-        code = response.motion_plan_response.error_code.val
-        trajectory = response.motion_plan_response.trajectory.joint_trajectory
-        if code != 1 or not trajectory.points:
+        # ValidateSolution can reject one RRTConnect sample (error 99999)
+        # without using the remaining attempts. Try again. A clear path for
+        # this dock move is a few tens of milliseconds.
+        trajectory = None
+        code = None
+        for attempt in range(3):
+            response = self._call(self._plan_client, request, 60.0)
+            code = response.motion_plan_response.error_code.val
+            trajectory = response.motion_plan_response.trajectory.joint_trajectory
+            if code == 1 and trajectory.points:
+                break
+            self._publish(f"plan retry side={side} attempt={attempt + 1} error_code={code}")
+            trajectory = None
+        if trajectory is None or not trajectory.points:
             raise RuntimeError(f"plan to park/start {side} failed (error_code={code})")
         self._append_exact_goal(trajectory, goal)
         self._stamp_and_send(side, trajectory, deposit=False, segment=None, fault_watch=None)
@@ -2972,17 +2982,6 @@ class FakePrintHead(Node):
             spec["seat_quat"],
         )
 
-    def _place_iron_pad(self):
-        """Small shelf under the iron seat. The two-tool rack is not resized."""
-        spec = self._bays["soldering_iron"]
-        tip = spec["seat_tip"]
-        self._add_oriented_box(
-            "tool_soldering_iron_pad",
-            (0.028, 0.028, 0.006),
-            (float(tip[0]), float(tip[1]), float(tip[2]) - 0.025),
-            (0.0, 0.0, 0.0, 1.0),
-        )
-
     def _tool_scene(self, op, tool):
         self._publish(f"tool scene op={op} tool={tool}")
         if op == "detach":
@@ -3019,9 +3018,11 @@ class FakePrintHead(Node):
         self._loop_object_ids = [item for item in self._loop_object_ids if item != RACK_ID]
         self._place_tool("print_head")
         self._attach_tool("left", "gripper")
+        # The iron's collision body is the attached tool box. A separate
+        # shelf under the seat met left_jaw on the approach, and MoveIt
+        # then rejected the plan. The two-tool rack is not resized.
         if self._bays and "soldering_iron" in self._bays:
             self._place_tool("soldering_iron")
-            self._place_iron_pad()
 
     def _state_is_valid(self, left_joints):
         return self._valid(self._with_left(left_joints))
