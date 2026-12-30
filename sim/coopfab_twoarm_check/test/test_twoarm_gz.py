@@ -29,6 +29,7 @@ from rcl_interfaces.srv import GetParameters
 from geometry_msgs.msg import PoseStamped
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
+from launch.events.process import ProcessExited
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_testing.actions import ReadyToTest
 from moveit_msgs.msg import RobotState
@@ -43,6 +44,7 @@ from coopfab_twoarm_check.toolpath import (
     DEPOSITED_TOPIC,
     DESIRED_TOPIC,
     MIN_LINE_M,
+    g_wait_outcome,
     in_band,
 )
 
@@ -399,11 +401,11 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         values = [abs(vel.get(f"{side}_{suffix}", 0.0)) for suffix in ARM_JOINT_SUFFIXES]
         return max(values) if values else 0.0
 
-    def test_checks_f_through_h(self):
+    def test_checks_f_through_h(self, proc_info):
         self._start_bag()
         try:
             self._check_f_gazebo_hardware_and_joints()
-            self._check_g_toolpath()
+            self._check_g_toolpath(proc_info)
             self._check_h_arm_fault()
         finally:
             self._stop_bag()
@@ -475,15 +477,29 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self._spin_until(_joints_ready, 30.0, "prefixed joint states missing")
         _write_log("check_f.log", f"Check F: pass plugins={plugins}")
 
-    def _check_g_toolpath(self):
+    def _print_head_exited(self, proc_info):
+        try:
+            event = proc_info["fake_print_head"]
+        except KeyError:
+            return False
+        return isinstance(event, ProcessExited)
+
+    def _check_g_toolpath(self, proc_info):
         self._publish_command("start_g")
         end = time.monotonic() + 240.0
         saw_done = False
         while time.monotonic() < end:
             self._spin_once()
-            if any(line.startswith("G done") for line in self._status_lines()):
+            outcome = g_wait_outcome(self._status_lines(), self._print_head_exited(proc_info))
+            if outcome == "done":
                 saw_done = True
                 break
+            if outcome == "dead":
+                event = proc_info["fake_print_head"]
+                self.fail(
+                    "print head exited before the toolpath finished "
+                    f"(returncode={event.returncode}): {self._status_lines()[-8:]}"
+                )
         self.assertTrue(saw_done, f"print head did not finish the toolpath: {self._status_lines()[-8:]}")
         # trace_end is published on the same status topic before G done, so
         # the window is already closed. Score the pairs captured inside it.

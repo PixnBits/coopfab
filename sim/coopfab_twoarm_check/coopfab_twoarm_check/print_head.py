@@ -41,6 +41,7 @@ from visualization_msgs.msg import Marker
 
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
+    ARRIVE_JOINT_TOL_RAD,
     AXES,
     BAND_X,
     BAND_Y,
@@ -62,6 +63,7 @@ from coopfab_twoarm_check.toolpath import (
     ready_joints,
     sample_joint_values,
     segment_from,
+    with_exact_joint_goal,
 )
 
 REPO = os.environ.get("COOPFAB_ROOT", "/ws/src/coopfab")
@@ -97,10 +99,9 @@ H_FAULT_WATCH = "left"
 # grid sample whose pinned-macro FK is >=10 mm inside every band face:
 # (0.1969, -0.0131, 0.1909), min face 26.9 mm (y-); +x room 63.1 mm.
 H_RIGHT_START = (0.8, -1.4, 1.3, 0.0, 0.0)
-# Always plan to H_RIGHT_START (do not skip via _near). 0.08 rad is the
-# same arrival gate G uses; the 26.9 mm seed margin absorbs that scatter.
-# Then hold 1 s so /joint_states match the controller hold before the trace.
-H_SETTLE_JOINT_TOL_RAD = 0.08
+# Always plan to H_RIGHT_START (do not skip via _near). The approach
+# ends on those joints and waits inside ARRIVE_JOINT_TOL_RAD. Then hold
+# 1 s so /joint_states match the controller hold before the trace.
 H_SETTLE_TIME_S = 1.0
 
 
@@ -439,7 +440,35 @@ class FakePrintHead(Node):
         peaks = [abs(self._vel.get(name, 0.0)) for name in arm_joint_names(side)]
         return max(peaks) if peaks else 0.0
 
-    def _plan_to_joints(self, side, goal, tolerance=0.08):
+    def _max_joint_err(self, goal):
+        return max(abs(self._pos.get(name, 99.0) - value) for name, value in goal.items())
+
+    def _append_exact_goal(self, trajectory, goal):
+        # ±0.02 rad below is only the planner's acceptance region. The first
+        # in-band seed is 1.2 mm above the floor, and that box reaches about
+        # z=0.149. The controller follows the last point, so that point is
+        # the seed, not a sample inside the box.
+        names = list(trajectory.joint_names)
+        points = [
+            (tuple(float(value) for value in point.positions), _seconds(point.time_from_start))
+            for point in trajectory.points
+        ]
+        goal_positions = [float(goal[name]) for name in names]
+        updated = with_exact_joint_goal(points, goal_positions)
+        if len(updated) == len(points):
+            return
+        positions, when = updated[-1]
+        last = trajectory.points[-1]
+        point = JointTrajectoryPoint()
+        point.positions = list(positions)
+        if len(last.velocities) == len(names):
+            point.velocities = [0.0] * len(names)
+        if len(last.accelerations) == len(names):
+            point.accelerations = [0.0] * len(names)
+        point.time_from_start = _duration_msg(when)
+        trajectory.points.append(point)
+
+    def _plan_to_joints(self, side, goal):
         request = GetMotionPlan.Request()
         motion = request.motion_plan_request
         motion.pipeline_id = "ompl"
@@ -464,11 +493,19 @@ class FakePrintHead(Node):
         trajectory = response.motion_plan_response.trajectory.joint_trajectory
         if code != 1 or not trajectory.points:
             raise RuntimeError(f"plan to park/start {side} failed (error_code={code})")
+        self._append_exact_goal(trajectory, goal)
         self._stamp_and_send(side, trajectory, deposit=False, segment=None, fault_watch=None)
         self._wait_pred(
-            lambda: self._near(goal, tolerance),
+            lambda: (
+                self._near(goal, ARRIVE_JOINT_TOL_RAD)
+                and self._peak_vel(side) <= VEL_STOP_RAD_S
+            ),
             40.0,
-            f"{side} did not reach the planned joints",
+            lambda: (
+                f"{side} did not reach the planned joints "
+                f"(max abs err {self._max_joint_err(goal):.4f} rad, "
+                f"peak vel {self._peak_vel(side):.4f})"
+            ),
         )
 
     def _ensure_outside(self, side):
@@ -747,7 +784,7 @@ class FakePrintHead(Node):
             goal = best["seed"]
             axis = best["axis"]
             self._publish(f"moving {side} to H start")
-            self._plan_to_joints(side, goal, tolerance=H_SETTLE_JOINT_TOL_RAD)
+            self._plan_to_joints(side, goal)
             self._spin(H_SETTLE_TIME_S)
         else:
             best = None
@@ -775,7 +812,7 @@ class FakePrintHead(Node):
             goal = best["seed"]
             axis = best["axis"]
             self._publish(f"moving {side} to toolpath start")
-            if not self._near(goal, 0.08):
+            if not self._near(goal, ARRIVE_JOINT_TOL_RAD):
                 self._plan_to_joints(side, goal)
         arrived = dict(self._pos)
         start = self._fk_nozzle(side, arrived)
