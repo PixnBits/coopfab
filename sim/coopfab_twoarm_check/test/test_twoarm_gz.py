@@ -24,6 +24,7 @@ import yaml
 from rclpy.executors import SingleThreadedExecutor
 from ament_index_python.packages import get_package_share_directory
 from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
+from coopfab_twoarm_check.cm_client import call_bounded, require_patched_rmw, switch_idempotent
 from rcl_interfaces.srv import GetParameters
 from geometry_msgs.msg import PoseStamped
 from launch import LaunchDescription
@@ -334,12 +335,21 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
                 return
         self.fail(detail)
 
+    def _spin_future(self, future, timeout):
+        self._executor.spin_until_future_complete(future, timeout_sec=timeout)
+
     def _call(self, client, request, timeout):
         self.assertTrue(client.wait_for_service(timeout_sec=timeout), f"service not available: {client.srv_name}")
         future = client.call_async(request)
         self._executor.spin_until_future_complete(future, timeout_sec=timeout)
         self.assertTrue(future.done() and future.result() is not None, f"service call failed: {client.srv_name}")
         return future.result()
+
+    def _call_cm(self, client, request, timeout):
+        try:
+            return call_bounded(self._spin_future, client, request, timeout)
+        except TimeoutError as exc:
+            self.fail(str(exc))
 
     def _publish_command(self, text):
         msg = String()
@@ -405,15 +415,19 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             BRINGUP_TIMEOUT_S,
             "controller_manager list_controllers did not appear within 180 s",
         )
+        require_patched_rmw("gz")
 
         def _controllers_active():
-            if not self._list_controllers.service_is_ready():
+            try:
+                listed = call_bounded(
+                    self._spin_future,
+                    self._list_controllers,
+                    ListControllers.Request(),
+                    1.0,
+                )
+            except TimeoutError:
                 return False
-            future = self._list_controllers.call_async(ListControllers.Request())
-            self._executor.spin_until_future_complete(future, timeout_sec=5.0)
-            if not future.done() or future.result() is None:
-                return False
-            states = {controller.name: controller.state for controller in future.result().controller}
+            states = {controller.name: controller.state for controller in listed.controller}
             return all(states.get(name) == "active" for name in CONTROLLERS)
 
         self._spin_until(
@@ -421,12 +435,12 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             BRINGUP_TIMEOUT_S,
             "the six SO-101 controllers did not all become active under Gazebo",
         )
-        listed = self._call(self._list_controllers, ListControllers.Request(), 30.0)
+        listed = self._call_cm(self._list_controllers, ListControllers.Request(), 30.0)
         states = {controller.name: controller.state for controller in listed.controller}
         for name in CONTROLLERS:
             self.assertEqual(states.get(name), "active", f"{name} is not active: {states}")
 
-        hardware = self._call(self._list_hardware, ListHardwareComponents.Request(), 30.0)
+        hardware = self._call_cm(self._list_hardware, ListHardwareComponents.Request(), 30.0)
         by_name = {component.name: component for component in hardware.component}
         plugins = {}
         for name in ("left_SO_ARM101", "right_SO_ARM101"):
@@ -604,13 +618,17 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         _write_log("check_h_stop.log", text)
 
     def _switch_controllers(self, deactivate, activate):
-        request = SwitchController.Request()
-        request.activate_controllers = list(activate)
-        request.deactivate_controllers = list(deactivate)
-        request.strictness = SwitchController.Request.STRICT
-        request.activate_asap = True
-        request.timeout.sec = 5
-        return self._call(self._switch, request, 30.0)
+        try:
+            return switch_idempotent(
+                self._spin_future,
+                self._list_controllers,
+                self._switch,
+                deactivate,
+                activate,
+                30.0,
+            )
+        except TimeoutError as exc:
+            self.fail(str(exc))
 
     def _start_bag(self):
         os.makedirs(os.path.join(ARTIFACTS, "logs"), exist_ok=True)

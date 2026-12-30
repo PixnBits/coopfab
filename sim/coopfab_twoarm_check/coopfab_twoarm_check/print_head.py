@@ -140,6 +140,7 @@ class FakePrintHead(Node):
         self._command = ""
         self._ctrl_states = {}
         self._ctrl_future = None
+        self._ctrl_next_send = 0.0
         self._ctrl_logged = None
         self._deposit_points = []
         self._trace_errors = []
@@ -383,35 +384,45 @@ class FakePrintHead(Node):
             f"joint states incomplete: {sorted(self._pos)}",
         )
 
+    def _take_controllers(self):
+        try:
+            result = self._ctrl_future.result()
+        except Exception as exc:
+            result = None
+            self._publish(f"controllers call failed: {exc}")
+        self._ctrl_future = None
+        if result is None:
+            return
+        states = {item.name: item.state for item in result.controller}
+        if states != self._ctrl_logged:
+            summary = " ".join(f"{name}={state}" for name, state in sorted(states.items()))
+            self._publish(f"controllers {summary}".rstrip())
+            self._ctrl_logged = states
+        self._ctrl_states = states
+
     def _refresh_controllers(self, *, wait=True):
-        # Not safe to call while self._executor is already spinning.
-        # wait=False harvests a response the trace drain already took. It does
-        # not spin (a 1 s timeout would rebuild the wait and skip /clock) and
-        # does not cancel. Cancelling list_controllers while gz is sending the
-        # response aborts controller_manager with "failed to send response:
-        # cannot publish data".
-        if wait and self._ctrl_future is not None and not self._ctrl_future.done():
-            self._executor.spin_until_future_complete(self._ctrl_future, timeout_sec=1.0)
-            if not self._ctrl_future.done():
-                self._list_controllers.remove_pending_request(self._ctrl_future)
-                self._ctrl_future.cancel()
-                self._ctrl_future = None
+        # list_controllers is read-only. One request is outstanding. A dropped
+        # reply is removed and sent again about once a second. Do not cancel:
+        # issue #4 aborts controller_manager when the reply write fails, which
+        # is independent of the client cancelling. wait=False must not spin.
+        # The trace path uses that so this call does not rebuild the wait set.
+        now = time.monotonic()
         if self._ctrl_future is not None and self._ctrl_future.done():
-            try:
-                result = self._ctrl_future.result()
-            except Exception as exc:
-                result = None
-                self._publish(f"controllers call failed: {exc}")
-            self._ctrl_future = None
-            if result is not None:
-                states = {item.name: item.state for item in result.controller}
-                if states != self._ctrl_logged:
-                    summary = " ".join(f"{name}={state}" for name, state in sorted(states.items()))
-                    self._publish(f"controllers {summary}".rstrip())
-                    self._ctrl_logged = states
-                self._ctrl_states = states
-        if self._ctrl_future is None and self._list_controllers.service_is_ready():
+            self._take_controllers()
+        elif wait and self._ctrl_future is not None:
+            self._executor.spin_until_future_complete(self._ctrl_future, timeout_sec=1.0)
+            if self._ctrl_future.done():
+                self._take_controllers()
+            else:
+                self._list_controllers.remove_pending_request(self._ctrl_future)
+                self._ctrl_future = None
+        if (
+            self._ctrl_future is None
+            and self._list_controllers.service_is_ready()
+            and now >= self._ctrl_next_send
+        ):
             self._ctrl_future = self._list_controllers.call_async(ListControllers.Request())
+            self._ctrl_next_send = now + 1.0
 
     def _wait_command(self, expected, timeout):
         self._publish(f"waiting for {expected}")

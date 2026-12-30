@@ -38,6 +38,7 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
+from coopfab_twoarm_check.cm_client import call_bounded, require_patched_rmw, switch_idempotent
 from geometry_msgs.msg import Pose, PoseStamped
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
@@ -283,6 +284,9 @@ class TestTwoArmChecks(unittest.TestCase):
                 return
         self.fail(detail)
 
+    def _spin_future(self, future, timeout):
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
+
     def _call(self, client, request, timeout):
         self.assertTrue(
             client.wait_for_service(timeout_sec=timeout),
@@ -292,6 +296,12 @@ class TestTwoArmChecks(unittest.TestCase):
         rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
         self.assertTrue(future.done() and future.result() is not None, f"service call failed: {client.srv_name}")
         return future.result()
+
+    def _call_cm(self, client, request, timeout):
+        try:
+            return call_bounded(self._spin_future, client, request, timeout)
+        except TimeoutError as exc:
+            self.fail(str(exc))
 
     def _state_msg(self, joints):
         state = RobotState()
@@ -447,15 +457,19 @@ class TestTwoArmChecks(unittest.TestCase):
             BRINGUP_TIMEOUT_S,
             "controller_manager list_controllers did not appear within 180 s",
         )
+        require_patched_rmw("mock")
 
         def _controllers_active():
-            if not self._list_controllers.service_is_ready():
+            try:
+                listed = call_bounded(
+                    self._spin_future,
+                    self._list_controllers,
+                    ListControllers.Request(),
+                    1.0,
+                )
+            except TimeoutError:
                 return False
-            future = self._list_controllers.call_async(ListControllers.Request())
-            rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
-            if not future.done() or future.result() is None:
-                return False
-            states = {controller.name: controller.state for controller in future.result().controller}
+            states = {controller.name: controller.state for controller in listed.controller}
             return all(states.get(name) == "active" for name in CONTROLLERS)
 
         self._spin_until(
@@ -463,12 +477,12 @@ class TestTwoArmChecks(unittest.TestCase):
             BRINGUP_TIMEOUT_S,
             "the six SO-101 controllers did not all become active",
         )
-        listed = self._call(self._list_controllers, ListControllers.Request(), 30.0)
+        listed = self._call_cm(self._list_controllers, ListControllers.Request(), 30.0)
         states = {controller.name: controller.state for controller in listed.controller}
         for name in CONTROLLERS:
             self.assertEqual(states.get(name), "active", f"{name} is not active: {states}")
 
-        hardware = self._call(self._list_hardware, ListHardwareComponents.Request(), 30.0)
+        hardware = self._call_cm(self._list_hardware, ListHardwareComponents.Request(), 30.0)
         plugins = {}
         for component in hardware.component:
             interface_names = [item.name for item in component.command_interfaces]
@@ -901,19 +915,23 @@ class TestTwoArmChecks(unittest.TestCase):
             3.0,
             f"watchdog did not report OK after reactivation: {self._watchdog}",
         )
-        listed = self._call(self._list_controllers, ListControllers.Request(), 30.0)
+        listed = self._call_cm(self._list_controllers, ListControllers.Request(), 30.0)
         states = {controller.name: controller.state for controller in listed.controller}
         for name in JOINT_STATE_BROADCASTERS:
             self.assertEqual(states.get(name), "active", f"broadcaster state: {states}")
 
     def _switch_controllers(self, deactivate, activate):
-        request = SwitchController.Request()
-        request.activate_controllers = list(activate)
-        request.deactivate_controllers = list(deactivate)
-        request.strictness = SwitchController.Request.STRICT
-        request.activate_asap = True
-        request.timeout.sec = 5
-        return self._call(self._switch, request, 30.0)
+        try:
+            return switch_idempotent(
+                self._spin_future,
+                self._list_controllers,
+                self._switch,
+                deactivate,
+                activate,
+                30.0,
+            )
+        except TimeoutError as exc:
+            self.fail(str(exc))
 
     def _check_e_bag_and_gitignore(self):
         self.assertIsNotNone(self._bag_dir, "bag directory was not set")

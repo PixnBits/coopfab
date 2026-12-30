@@ -152,6 +152,49 @@ test -f /opt/so_arm_ws/install/setup.bash
 rm -rf /tmp/ros2_so_arm /opt/so_arm_ws/build /opt/so_arm_ws/log /opt/so_arm_ws/src
 EOF
 
+# Issue #4: a failed service-reply write must not abort controller_manager.
+# Rebuild only librmw_fastrtps_shared_cpp.so from the upstream commit that
+# matches the installed 8.4.5 deb. See docker/patches/README.md.
+ARG RMW_FASTRTPS_SHA=6bba0a746ba362ead10585bf4f4bbc49d62e0955
+COPY docker/patches/rmw-fastrtps-8.4.5-issue4-drop-reply.patch /tmp/issue4-rmw.patch
+RUN <<'EOF'
+set -eux
+ver=$(dpkg-query -W -f '${Version}' ros-jazzy-rmw-fastrtps-shared-cpp)
+case "$ver" in
+  8.4.5-*) ;;
+  *)
+    echo "installed rmw_fastrtps_shared_cpp is ${ver}, expected 8.4.5" >&2
+    exit 1
+    ;;
+esac
+rm -rf /tmp/rmw_fastrtps /tmp/rmw_ws
+mkdir -p /tmp/rmw_fastrtps /tmp/rmw_ws/src
+cd /tmp/rmw_fastrtps
+git init
+git remote add origin https://github.com/ros2/rmw_fastrtps.git
+git fetch --depth 1 origin "${RMW_FASTRTPS_SHA}"
+git checkout FETCH_HEAD
+test "$(git rev-parse HEAD)" = "${RMW_FASTRTPS_SHA}"
+grep -q '<version>8.4.5</version>' rmw_fastrtps_shared_cpp/package.xml
+git apply /tmp/issue4-rmw.patch
+cp -a rmw_fastrtps_shared_cpp /tmp/rmw_ws/src/
+cd /tmp/rmw_ws
+set +e
+set +u
+. /opt/ros/jazzy/setup.sh
+set -e
+colcon build --packages-select rmw_fastrtps_shared_cpp --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+lib=/tmp/rmw_ws/install/rmw_fastrtps_shared_cpp/lib/librmw_fastrtps_shared_cpp.so
+test -f "$lib"
+soname=$(readelf -d "$lib" | awk -F'[][]' '/SONAME/ {print $2}')
+test "$soname" = "librmw_fastrtps_shared_cpp.so"
+marker='COOPFAB_RMW_ISSUE4_PATCH rmw_fastrtps 8.4.5 6bba0a746ba362ead10585bf4f4bbc49d62e0955'
+grep -a -F -q "$marker" "$lib"
+cp -a "$lib" /opt/ros/jazzy/lib/librmw_fastrtps_shared_cpp.so
+grep -a -F -q "$marker" /opt/ros/jazzy/lib/librmw_fastrtps_shared_cpp.so
+rm -rf /tmp/rmw_fastrtps /tmp/rmw_ws /tmp/issue4-rmw.patch
+EOF
+
 RUN mkdir -m 777 /ws
 
 WORKDIR /ws

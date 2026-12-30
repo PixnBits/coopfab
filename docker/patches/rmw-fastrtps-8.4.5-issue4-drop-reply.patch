@@ -1,0 +1,33 @@
+diff --git a/rmw_fastrtps_shared_cpp/src/rmw_response.cpp b/rmw_fastrtps_shared_cpp/src/rmw_response.cpp
+index f894998..c2ff080 100644
+--- a/rmw_fastrtps_shared_cpp/src/rmw_response.cpp
++++ b/rmw_fastrtps_shared_cpp/src/rmw_response.cpp
+@@ -19,6 +19,7 @@
+ #include "fastdds/rtps/common/WriteParams.h"
+ #include "fastdds/dds/core/StackAllocatedSequence.hpp"
+ 
++#include "rcutils/logging_macros.h"
+ #include "rmw/error_handling.h"
+ #include "rmw/rmw.h"
+ #include "rmw/impl/cpp/macros.hpp"
+@@ -162,7 +163,20 @@ __rmw_send_response(
+   if (info->response_writer_->write(&data, wparams)) {
+     returnedValue = RMW_RET_OK;
+   } else {
++    // A failed reply write used to return RMW_RET_ERROR. rclcpp then throws
++    // out of the executor thread and aborts controller_manager. TIMEOUT is
++    // the existing non-fatal path: the reply is dropped and the caller logs.
++    // The text is distinct from the discovery-race timeout above
++    // ("client will not receive response"). Simulation image only.
++    static const char coopfab_issue4_patch_marker[] =
++      "cannot publish data; dropping service reply "
++      "(COOPFAB_RMW_ISSUE4_PATCH rmw_fastrtps 8.4.5 6bba0a746ba362ead10585bf4f4bbc49d62e0955)";
++    RCUTILS_LOG_WARN_NAMED(
++      "rmw_fastrtps_shared_cpp",
++      "%s",
++      coopfab_issue4_patch_marker);
+     RMW_SET_ERROR_MSG("cannot publish data");
++    return RMW_RET_TIMEOUT;
+   }
+ 
+   return returnedValue;
