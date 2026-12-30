@@ -62,6 +62,27 @@ fi
 export AMENT_PREFIX_PATH="/ws/install/coopfab_twoarm_check${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}"
 echo "AMENT_PREFIX_PATH=${AMENT_PREFIX_PATH}"
 
+# Resolve the commit before any bare-repo workaround. A worktree .git
+# file points at a gitdir that is not mounted here. COOPFAB_COMMIT or
+# artifacts/COMMIT (written by the host before docker run) is the SHA
+# the manifest records.
+resolve_commit() {
+    local sha="${COOPFAB_COMMIT:-}"
+    if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+        sha=$(git -C /ws/src/coopfab rev-parse HEAD 2>/dev/null || true)
+    fi
+    if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]] && [[ -f /ws/src/coopfab/artifacts/COMMIT ]]; then
+        sha=$(tr -d '[:space:]' < /ws/src/coopfab/artifacts/COMMIT)
+    fi
+    if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "COOPFAB_COMMIT is not a 40-digit sha" >&2
+        exit 1
+    fi
+    export COOPFAB_COMMIT="${sha}"
+}
+resolve_commit
+echo "COOPFAB_COMMIT=${COOPFAB_COMMIT}"
+
 # A git worktree's .git file points at a gitdir that is not mounted.
 # `git init <dir>` would put the git dir in <dir>/.git, so GIT_DIR must be
 # a bare repo. Check E then sees this tree's .gitignore. Do not rewrite

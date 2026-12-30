@@ -62,6 +62,14 @@ Each arm has a fixed frame `{side}_nozzle_tcp` on `{side}_gripper_frame_link`. T
 
 Check G's Cartesian tolerance is a budget measured in this sim: peak 1.7 mm and RMS 1.1 mm. That is twice the print-head peak of 0.814 mm and RMS of 0.528 mm from the measurement run, rounded up to 0.1 mm. It is not a hardware spec. Check H deactivates the parked arm's trajectory controller; the print head cancels the arm that is still on the line.
 
+## Simulated CAD loop
+
+`scripts/cad_to_part.sh PART.stl` is the one unattended command. It slices the mesh with Ubuntu noble `slic3r` `1.3.0+dfsg1-5build6` and moves `left_nozzle_tcp` through the layers in headless Gazebo. The right arm stays parked. Finished layers are MoveIt collision objects. There is no filament physics.
+
+The JSON report is a simulated geometric check: `check_kind` is `simulated_geometric_check` and `camera_inspection` is false. The tolerance is sim-derived from this Gazebo cell. It is not a camera inspection and not a hardware spec.
+
+Checks I, J, and K run in the Gazebo launch test after F–H. I requires the report to pass. J rejects an unreachable plate before any trajectory goal. K drops the simulated extrusion rate and requires the report to fail. Checks A–H, including check G's arrival, keep their budgets. `launch/headless.launch.py` is still the mock-hardware default.
+
 ## Run the container test
 
 From the repo root, on a machine that already has Docker:

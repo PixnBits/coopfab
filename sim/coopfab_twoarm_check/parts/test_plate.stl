@@ -1,0 +1,86 @@
+solid coopfab_test_plate
+  facet normal 0.0 0.0 -1.0
+    outer loop
+      vertex 0.0 0.0 0.0
+      vertex 8.0 6.0 0.0
+      vertex 8.0 0.0 0.0
+    endloop
+  endfacet
+  facet normal 0.0 0.0 -1.0
+    outer loop
+      vertex 0.0 0.0 0.0
+      vertex 0.0 6.0 0.0
+      vertex 8.0 6.0 0.0
+    endloop
+  endfacet
+  facet normal 0.0 0.0 1.0
+    outer loop
+      vertex 0.0 0.0 0.4
+      vertex 8.0 0.0 0.4
+      vertex 8.0 6.0 0.4
+    endloop
+  endfacet
+  facet normal 0.0 0.0 1.0
+    outer loop
+      vertex 0.0 0.0 0.4
+      vertex 8.0 6.0 0.4
+      vertex 0.0 6.0 0.4
+    endloop
+  endfacet
+  facet normal 0.0 -1.0 0.0
+    outer loop
+      vertex 0.0 0.0 0.0
+      vertex 8.0 0.0 0.0
+      vertex 8.0 0.0 0.4
+    endloop
+  endfacet
+  facet normal 0.0 -1.0 0.0
+    outer loop
+      vertex 0.0 0.0 0.0
+      vertex 8.0 0.0 0.4
+      vertex 0.0 0.0 0.4
+    endloop
+  endfacet
+  facet normal 0.0 1.0 0.0
+    outer loop
+      vertex 0.0 6.0 0.0
+      vertex 0.0 6.0 0.4
+      vertex 8.0 6.0 0.4
+    endloop
+  endfacet
+  facet normal 0.0 1.0 0.0
+    outer loop
+      vertex 0.0 6.0 0.0
+      vertex 8.0 6.0 0.4
+      vertex 8.0 6.0 0.0
+    endloop
+  endfacet
+  facet normal -1.0 0.0 0.0
+    outer loop
+      vertex 0.0 0.0 0.0
+      vertex 0.0 0.0 0.4
+      vertex 0.0 6.0 0.4
+    endloop
+  endfacet
+  facet normal -1.0 0.0 0.0
+    outer loop
+      vertex 0.0 0.0 0.0
+      vertex 0.0 6.0 0.4
+      vertex 0.0 6.0 0.0
+    endloop
+  endfacet
+  facet normal 1.0 0.0 0.0
+    outer loop
+      vertex 8.0 0.0 0.0
+      vertex 8.0 6.0 0.0
+      vertex 8.0 6.0 0.4
+    endloop
+  endfacet
+  facet normal 1.0 0.0 0.0
+    outer loop
+      vertex 8.0 0.0 0.0
+      vertex 8.0 6.0 0.4
+      vertex 8.0 0.0 0.4
+    endloop
+  endfacet
+endsolid coopfab_test_plate
