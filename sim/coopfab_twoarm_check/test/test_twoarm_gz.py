@@ -38,8 +38,8 @@ from launch.actions import IncludeLaunchDescription
 from launch.events.process import ProcessExited
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_testing.actions import ReadyToTest
-from moveit_msgs.msg import RobotState
-from moveit_msgs.srv import GetPositionFK, GetStateValidity
+from moveit_msgs.msg import PlanningSceneComponents, RobotState
+from moveit_msgs.srv import GetPlanningScene, GetPositionFK, GetStateValidity
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
@@ -60,6 +60,15 @@ from coopfab_twoarm_check.toolpath import (
     MIN_LINE_M,
     g_wait_outcome,
     in_band,
+)
+from coopfab_twoarm_check.tools import (
+    RACK_ID,
+    SEAT_TOPIC,
+    TOOL_APPROACH_BUDGET_M,
+    TOOL_SEAT_BUDGET_M,
+    TOOL_TRACK_PEAK_BUDGET_M,
+    TOOL_TRACK_RMS_BUDGET_M,
+    object_id,
 )
 
 REPO = os.environ.get("COOPFAB_ROOT", "/ws/src/coopfab")
@@ -391,6 +400,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self._switch = self.node.create_client(SwitchController, "/controller_manager/switch_controller")
         self._fk = self.node.create_client(GetPositionFK, "/compute_fk")
         self._validity = self.node.create_client(GetStateValidity, "/check_state_validity")
+        self._scene = self.node.create_client(GetPlanningScene, "/get_planning_scene")
 
     def _on_description(self, msg):
         self._robot_description = msg.data
@@ -522,6 +532,10 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self._check_m_reassign()
         self._check_o_overhang()
         self._check_p_support_loss()
+        # S before R: R mounts print_head. T swaps back and faults.
+        self._check_s_wrong_tool()
+        self._check_r_swap()
+        self._check_t_fault()
 
     def _check_f_gazebo_hardware_and_joints(self):
         self._spin_until(
@@ -1518,3 +1532,308 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             f"safe_stop_arm=left safe_stop_in_band=true "
             f"grants={paired.get('grants')} unapproved=0 {line}",
         )
+
+    def _scene_ids(self):
+        request = GetPlanningScene.Request()
+        request.components.components = (
+            PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS
+            | PlanningSceneComponents.WORLD_OBJECT_NAMES
+        )
+        response = self._call(self._scene, request, 30.0)
+        attached = [
+            item.object.id for item in response.scene.robot_state.attached_collision_objects
+        ]
+        world = [item.id for item in response.scene.world.collision_objects]
+        return attached, world
+
+    def _assert_tool_bag(self, report_dir, bag_name="bag", seat=False):
+        bag_dir = os.path.join(report_dir, bag_name)
+        metadata = os.path.join(bag_dir, "metadata.yaml")
+        self.assertTrue(os.path.isfile(metadata), f"tool bag metadata missing under {bag_dir}")
+        mcaps = [name for name in os.listdir(bag_dir) if name.endswith(".mcap")]
+        self.assertTrue(mcaps, f"no mcap in {bag_dir}")
+        with open(metadata, encoding="utf-8") as handle:
+            counts = _topic_message_counts(handle.read())
+        for topic in ("/joint_states", "/coopfab/print_status"):
+            self.assertGreater(counts.get(topic, 0), 0, f"{topic} missing in {bag_dir}")
+        if seat:
+            self.assertGreater(counts.get(SEAT_TOPIC, 0), 0, f"{SEAT_TOPIC} missing in {bag_dir}")
+            texts = _bag_strings(bag_dir, SEAT_TOPIC)
+            self.assertTrue(texts, f"no {SEAT_TOPIC} payload in {bag_dir}")
+            return counts, texts
+        return counts, []
+
+    def _assert_tool_manifest(self, report_path, result):
+        manifest_path = os.path.join(os.path.dirname(report_path), "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertRegex(manifest.get("commit", ""), r"^[0-9a-f]{40}$")
+        env_commit = os.environ.get("COOPFAB_COMMIT", "").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", env_commit):
+            self.assertEqual(manifest["commit"], env_commit)
+        self.assertEqual(manifest.get("result"), result)
+        self.assertEqual(manifest.get("report"), "report.json")
+        swap = manifest.get("tool_swap") or {}
+        self.assertEqual(swap.get("label"), "placeholder")
+        geometry = swap.get("geometry") or {}
+        self.assertEqual(geometry.get("gripper", {}).get("label"), "placeholder")
+        self.assertEqual(geometry.get("print_head", {}).get("label"), "placeholder")
+        self.assertNotEqual(
+            geometry.get("gripper", {}).get("tcp_offset_m"),
+            geometry.get("print_head", {}).get("tcp_offset_m"),
+        )
+        return manifest
+
+    def _check_s_wrong_tool(self):
+        self._publish_command("start_tool_setup")
+        found = {}
+
+        def _setup_line():
+            for _stamp, text in self._status:
+                if text.startswith("tool setup failed"):
+                    found["fail"] = text
+                    return True
+                if text.startswith("tool setup ready"):
+                    found["line"] = text
+                    return True
+            return False
+
+        self._spin_until(_setup_line, 420.0, "tool dock was not ready")
+        if "fail" in found:
+            self.fail(found["fail"])
+        setup = found["line"]
+        self.assertIn("mounted=gripper", setup)
+        before = len(self._status)
+        self._joints.start_span(ARM_JOINT_NAMES)
+        self._publish_command("start_s")
+        line = self._wait_status("S refused", 180.0)
+        live_span = self._joints.span_rad()
+        live_complete = self._joints._span_complete
+        self._joints.stop_span()
+        fields = _fields(line)
+        self.assertEqual(fields.get("arm"), "left", line)
+        self.assertEqual(fields.get("required"), "print_head", line)
+        self.assertEqual(fields.get("mounted"), "gripper", line)
+        self.assertEqual(fields.get("reason"), "wrong_tool", line)
+        self.assertEqual(fields.get("goals"), "0", line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertEqual(document.get("check"), "S")
+        self.assertEqual(document.get("status"), "refused")
+        self.assertIs(document.get("refused"), True)
+        self.assertEqual(document.get("reason"), "wrong_tool")
+        self.assertEqual(document.get("goals_sent"), 0)
+        self.assertEqual(document.get("mounted_tool", {}).get("left"), "gripper")
+        self.assertEqual(document.get("no_motion_label"), GATE_LABEL)
+        self.assertEqual(document.get("no_motion_budget_rad"), NO_MOTION_JOINT_SPAN_RAD)
+        self.assertEqual(document.get("tolerance", {}).get("label"), "sim-derived")
+        report_span = document.get("joint_span_rad")
+        self.assertIsNotNone(report_span, document)
+        self.assertLessEqual(float(report_span), NO_MOTION_JOINT_SPAN_RAD, document)
+        window = self._status_since(before)
+        self.assertTrue(any(text.startswith("tool refuse ") for text in window), window)
+        self.assertFalse(any(text.startswith("tool move ") for text in window), window)
+        self.assertFalse(any(text.startswith("tool segment ") for text in window), window)
+        bag_dir = os.path.join(os.path.dirname(report_path), "bag")
+        bag_span, bag_count, bag_complete = self._assert_no_motion(bag_dir, live_span, "S")
+        self._assert_tool_bag(os.path.dirname(report_path), seat=False)
+        manifest = self._assert_tool_manifest(report_path, "pass")
+        refusals = (manifest.get("tool_swap") or {}).get("refusals") or []
+        self.assertTrue(any(item.get("reason") == "wrong_tool" for item in refusals), manifest)
+        _write_log(
+            "check_s.log",
+            "Check S: pass "
+            f"live_span_rad={live_span:.6f} live_samples={live_complete} "
+            f"bag_span_rad={bag_span:.6f} bag_joint_states={bag_count} "
+            f"bag_complete={bag_complete} report_span_rad={float(report_span):.6f} "
+            f"goals=0 reason=wrong_tool {line}",
+        )
+
+    def _check_r_swap(self):
+        before = len(self._status)
+        self._publish_command("start_r")
+        line = self._wait_status("R done", 600.0)
+        fields = _fields(line)
+        self.assertEqual(fields.get("pass"), "true", line)
+        self.assertEqual(fields.get("status"), "completed", line)
+        self.assertEqual(fields.get("mounted"), "print_head", line)
+        self.assertEqual(fields.get("attached"), object_id("print_head"), line)
+        self.assertGreater(int(fields.get("goals", "0")), 0, line)
+        self.assertGreaterEqual(int(fields.get("approaches", "0")), 2, line)
+        self.assertGreaterEqual(int(fields.get("seats", "0")), 2, line)
+        self.assertGreaterEqual(int(fields.get("docks", "0")), 1, line)
+        self.assertGreaterEqual(int(fields.get("undocks", "0")), 1, line)
+        self.assertGreaterEqual(int(fields.get("verifies", "0")), 1, line)
+        self.assertGreaterEqual(int(fields.get("departs", "0")), 1, line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertEqual(document.get("check"), "R")
+        self.assertEqual(document.get("status"), "completed")
+        self.assertEqual(document.get("mounted_tool", {}).get("left"), "print_head")
+        self.assertEqual(document.get("attached_collision_id"), object_id("print_head"))
+        self.assertEqual(document.get("tcp_offset_m", {}).get("left"), [0.0, 0.0, 0.03])
+        self.assertIs(document.get("placeholder"), True)
+        self.assertEqual(document.get("geometry_label"), "placeholder")
+        sequence = document.get("sequence") or {}
+        self.assertGreaterEqual(sequence.get("approaches") or 0, 2, sequence)
+        self.assertGreaterEqual(sequence.get("seats") or 0, 2, sequence)
+        self.assertGreaterEqual(sequence.get("docks") or 0, 1, sequence)
+        self.assertGreaterEqual(sequence.get("undocks") or 0, 1, sequence)
+        self.assertGreaterEqual(sequence.get("verifications") or 0, 1, sequence)
+        self.assertGreaterEqual(sequence.get("departs") or 0, 1, sequence)
+        tolerance = document.get("tolerance") or {}
+        self.assertEqual(tolerance.get("label"), "sim-derived")
+        self.assertEqual(tolerance.get("approach_m"), TOOL_APPROACH_BUDGET_M)
+        self.assertEqual(tolerance.get("seat_m"), TOOL_SEAT_BUDGET_M)
+        self.assertEqual(tolerance.get("track_peak_m"), TOOL_TRACK_PEAK_BUDGET_M)
+        self.assertEqual(tolerance.get("track_rms_m"), TOOL_TRACK_RMS_BUDGET_M)
+        self.assertIsNotNone(document.get("approach_error_m"), document)
+        self.assertIsNotNone(document.get("seat_error_m"), document)
+        self.assertLessEqual(float(document["approach_error_m"]), TOOL_APPROACH_BUDGET_M, document)
+        self.assertLessEqual(float(document["seat_error_m"]), TOOL_SEAT_BUDGET_M, document)
+        tracking = document.get("tracking") or {}
+        self.assertEqual(tracking.get("label"), "sim-derived")
+        self.assertGreaterEqual(tracking.get("samples") or 0, 5, tracking)
+        self.assertLessEqual(float(tracking["peak_m"]), TOOL_TRACK_PEAK_BUDGET_M, tracking)
+        self.assertLessEqual(float(tracking["rms_m"]), TOOL_TRACK_RMS_BUDGET_M, tracking)
+        self.assertEqual(tracking.get("tcp_offset_m"), [0.0, 0.0, 0.03])
+        self.assertEqual(tracking.get("tcp_frame"), "left_gripper_frame_link")
+        self.assertIs(tracking.get("in_band"), True, tracking)
+        self.assertGreaterEqual(float(tracking["length_m"]), MIN_LINE_M, tracking)
+        separation = _dist(tracking["start_tip_m"], tracking["start_nozzle_m"])
+        self.assertAlmostEqual(separation, 0.02, delta=0.004, msg=tracking)
+        events = document.get("events") or []
+        kinds = [event.get("kind") for event in events]
+        self.assertIn("transition", kinds)
+        self.assertIn("dock", kinds)
+        self.assertIn("undock", kinds)
+        verify = [event for event in events if event.get("kind") == "verify"]
+        self.assertEqual(len(verify), 1, events)
+        self.assertTrue(verify[0].get("ok"), verify)
+        self.assertEqual(verify[0].get("tool_id"), "print_head", verify)
+        dock = document.get("dock") or {}
+        self.assertEqual(dock.get("label"), "placeholder")
+        self.assertEqual(dock.get("rack_id"), RACK_ID)
+        attached, world = self._scene_ids()
+        self.assertIn(object_id("print_head"), attached, attached)
+        self.assertNotIn(object_id("gripper"), attached, attached)
+        self.assertIn(object_id("gripper"), world, world)
+        self.assertIn(RACK_ID, world, world)
+        _counts, seat_text = self._assert_tool_bag(os.path.dirname(report_path), seat=True)
+        self.assertTrue(any("tool_id=print_head" in text and "ok=true" in text for text in seat_text), seat_text)
+        manifest = self._assert_tool_manifest(report_path, "pass")
+        swap = manifest.get("tool_swap") or {}
+        self.assertGreaterEqual(len(swap.get("transitions") or []), 1, swap)
+        self.assertTrue(swap.get("dock_events"), swap)
+        self.assertTrue(any(item.get("ok") for item in (swap.get("verifications") or [])), swap)
+        window = self._status_since(before)
+        self.assertTrue(any(text.startswith("tool state ") for text in window), window[-30:])
+        self.assertTrue(any(text.startswith("tool dock ") for text in window), window[-30:])
+        self.assertTrue(any(text.startswith("tool undock ") for text in window), window[-40:])
+        self.assertTrue(any(text.startswith("tool verify ") for text in window), window[-40:])
+        _write_log(
+            "check_r.log",
+            "Check R: pass "
+            f"approach_m={document['approach_error_m']} budget_m={TOOL_APPROACH_BUDGET_M} "
+            f"seat_m={document['seat_error_m']} seat_budget_m={TOOL_SEAT_BUDGET_M} "
+            f"peak_m={tracking.get('peak_m')} rms_m={tracking.get('rms_m')} "
+            f"samples={tracking.get('samples')} length_m={tracking.get('length_m')} "
+            f"approaches={sequence.get('approaches')} seats={sequence.get('seats')} "
+            f"docks={sequence.get('docks')} undocks={sequence.get('undocks')} "
+            f"verifies={sequence.get('verifications')} departs={sequence.get('departs')} "
+            f"goals={fields.get('goals')} {line}",
+        )
+
+    def _check_t_fault(self):
+        before = len(self._status)
+        self._publish_command("start_t")
+        halted = self._wait_status("T halted", 600.0)
+        halted_fields = _fields(halted)
+        self.assertEqual(halted_fields.get("mounted"), "unknown", halted)
+        self.assertEqual(halted_fields.get("reason"), "tool_seat_mismatch", halted)
+        self.assertEqual(halted_fields.get("departed"), "false", halted)
+        self.assertGreater(int(halted_fields.get("goals", "0")), 0, halted)
+        attached, _world = self._scene_ids()
+        self.assertNotIn(object_id("print_head"), attached, attached)
+        self.assertNotIn(object_id("gripper"), attached, attached)
+        window = self._status_since(before)
+        self.assertFalse(any(text.startswith("tool move step=depart") for text in window), window)
+        self._joints.start_span(ARM_JOINT_NAMES)
+        self._publish_command("start_t_follow")
+        line = self._wait_status("T refused", 180.0)
+        live_span = self._joints.span_rad()
+        live_complete = self._joints._span_complete
+        self._joints.stop_span()
+        fields = _fields(line)
+        self.assertEqual(fields.get("mounted"), "unknown", line)
+        self.assertEqual(fields.get("reason"), "fault", line)
+        self.assertEqual(fields.get("refused"), "true", line)
+        self.assertEqual(fields.get("goals"), "0", line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(
+            report_path,
+            passed=False,
+            fault="tool_seat_mismatch",
+        )
+        self.assertEqual(document.get("check"), "T")
+        self.assertEqual(document.get("status"), "fault")
+        self.assertIs(document.get("pass"), False)
+        self.assertEqual(document.get("mounted_tool", {}).get("left"), "unknown")
+        self.assertIs(document.get("departed"), False)
+        self.assertEqual(document.get("safe_state"), "held")
+        follow = document.get("follow_up") or {}
+        self.assertIs(follow.get("refused"), True, follow)
+        self.assertEqual(follow.get("reason"), "fault", follow)
+        self.assertEqual(follow.get("goals_sent"), 0, follow)
+        self.assertEqual(follow.get("no_motion_label"), GATE_LABEL)
+        report_span = follow.get("joint_span_rad")
+        self.assertIsNotNone(report_span, document)
+        self.assertLessEqual(float(report_span), NO_MOTION_JOINT_SPAN_RAD, document)
+        self.assertIsNotNone(live_span, f"live span missing ({live_complete} samples)")
+        self.assertLessEqual(live_span, NO_MOTION_JOINT_SPAN_RAD, "live joint span during T follow-up")
+        follow_dir = os.path.join(os.path.dirname(report_path), "follow_up_bag")
+        bag_span, bag_count, bag_complete = self._assert_no_motion(follow_dir, live_span, "T")
+        _counts, seat_text = self._assert_tool_bag(os.path.dirname(report_path), seat=True)
+        self.assertTrue(any("ok=false" in text for text in seat_text), seat_text)
+        manifest = self._assert_tool_manifest(report_path, "fail")
+        self.assertTrue(manifest.get("follow_up_bag"))
+        verifications = (manifest.get("tool_swap") or {}).get("verifications") or []
+        self.assertTrue(any(item.get("ok") is False for item in verifications), verifications)
+        follow_window = self._status_since(before)
+        self.assertTrue(any(text.startswith("tool refuse ") for text in follow_window), follow_window[-15:])
+        _write_log(
+            "check_t.log",
+            "Check T: pass "
+            f"mounted=unknown reason=tool_seat_mismatch status=fault "
+            f"follow_refused=true follow_reason=fault "
+            f"live_span_rad={live_span:.6f} live_samples={live_complete} "
+            f"bag_span_rad={bag_span:.6f} bag_joint_states={bag_count} "
+            f"bag_complete={bag_complete} report_span_rad={float(report_span):.6f} "
+            f"departed=false {line}",
+        )
+
+
+def _bag_strings(bag_dir, topic):
+    """Payloads of std_msgs/String messages on one topic."""
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from std_msgs.msg import String as StringMsg
+
+    reader = rosbag2_py.SequentialReader()
+    reader.open(
+        rosbag2_py.StorageOptions(uri=bag_dir, storage_id="mcap"),
+        rosbag2_py.ConverterOptions(
+            input_serialization_format="cdr",
+            output_serialization_format="cdr",
+        ),
+    )
+    texts = []
+    while reader.has_next():
+        name, data, _stamp = reader.read_next()
+        if name != topic:
+            continue
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
+        msg = deserialize_message(data, StringMsg)
+        texts.append(msg.data)
+    return texts

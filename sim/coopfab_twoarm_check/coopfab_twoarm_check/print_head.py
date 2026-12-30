@@ -31,8 +31,22 @@ from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory
 from controller_manager_msgs.srv import ListControllers, SwitchController
 from geometry_msgs.msg import Point, Pose, PoseStamped
-from moveit_msgs.msg import CollisionObject, Constraints, JointConstraint, PlanningScene, RobotState
-from moveit_msgs.srv import ApplyPlanningScene, GetMotionPlan, GetPositionFK, GetStateValidity
+from moveit_msgs.msg import (
+    AttachedCollisionObject,
+    CollisionObject,
+    Constraints,
+    JointConstraint,
+    PlanningScene,
+    PlanningSceneComponents,
+    RobotState,
+)
+from moveit_msgs.srv import (
+    ApplyPlanningScene,
+    GetMotionPlan,
+    GetPlanningScene,
+    GetPositionFK,
+    GetStateValidity,
+)
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
@@ -71,7 +85,7 @@ from coopfab_twoarm_check.overhang import (
     PairedSupport,
     bed_for,
     build_overhang_report,
-    build_refusal_report,
+    build_refusal_report as build_overhang_refusal,
     nominal_part,
     part_manifest,
     support_loss_reason,
@@ -93,6 +107,31 @@ from coopfab_twoarm_check.loop import (
     world_motions,
     write_box_stl,
 )
+from coopfab_twoarm_check.tools import (
+    DOCK_LIFTS_M,
+    PLACEHOLDER_NOTE,
+    RACK_ID,
+    SEAT_TOPIC,
+    TOOLS,
+    ToolChanger,
+    add_follow_up,
+    build_fault_report,
+    build_refusal_report as build_tool_refusal,
+    build_swap_report,
+    build_tool_manifest,
+    dock_search_values,
+    dock_tip_ok,
+    execute_swap,
+    execute_task,
+    format_tool_event,
+    object_id,
+    rack_geometry,
+    rank_bay_pairs,
+    rotate_vector,
+    tool_offset,
+    tool_tip,
+    touch_links,
+)
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
     ARRIVE_JOINT_TOL_RAD,
@@ -105,6 +144,7 @@ from coopfab_twoarm_check.toolpath import (
     DESIRED_TOPIC,
     LINE_LENGTH_M,
     MIN_LINE_M,
+    NOZZLE_PLACEHOLDER_OFFSET_Z_M,
     PRINT_SPEED_M_S,
     STATUS_TOPIC,
     _room,
@@ -214,6 +254,7 @@ class FakePrintHead(Node):
         self._support_settle_error = None
         self._support_settle_point = None
         self._fk_cache = {}
+        self._fk_pose_cache = {}
         self._capture = None
         self._overhang_points = []
         self._base_points = []
@@ -255,6 +296,17 @@ class FakePrintHead(Node):
             SwitchController, "/controller_manager/switch_controller"
         )
         self._scene_client = self._ctrl_node.create_client(ApplyPlanningScene, "/apply_planning_scene")
+        self._scene_get = self._ctrl_node.create_client(GetPlanningScene, "/get_planning_scene")
+        self._seat_pub = self.create_publisher(String, SEAT_TOPIC, 10)
+        self._changer = ToolChanger(on_event=self._on_tool_event)
+        self._bays = None
+        self._rack = None
+        self._tool_scene_ready = False
+        self._tool_event_cursor = 0
+        self._tool_object_ids = []
+        self._tool_report_dir = None
+        self._tool_report_path = None
+        self._tool_swap_bag = None
         self._actions = {
             side: ActionClient(
                 self._ctrl_node,
@@ -781,6 +833,7 @@ class FakePrintHead(Node):
         fault_watch,
         fault_prefix="H",
         support_hold=None,
+        measure=None,
     ):
         # loss_here is local so a later park plan, which does not pass
         # support_hold, does not reuse a support-loss from this send.
@@ -832,7 +885,10 @@ class FakePrintHead(Node):
                 desired = _lerp(segment[0], segment[1], fraction)
                 self._publish_desired(side, desired)
                 if deposit and elapsed >= 0.0:
-                    actual = self._measured_tcp(side)
+                    if measure is None:
+                        actual = self._measured_tcp(side)
+                    else:
+                        actual = measure(side)
                     if actual is not None:
                         self._append_deposit(actual, side=side)
                         errors.append(_dist(actual, desired))
@@ -1136,9 +1192,9 @@ class FakePrintHead(Node):
             "  avoid_ros_namespace_conventions: false",
         ]
 
-    def _start_loop_bag(self, report_dir):
-        bag_dir = os.path.join(report_dir, "bag")
-        qos_path = os.path.join(report_dir, "bag_qos.yaml")
+    def _start_loop_bag(self, report_dir, extra_topics=None, bag_name="bag"):
+        bag_dir = os.path.join(report_dir, bag_name)
+        qos_path = os.path.join(report_dir, f"{bag_name}_qos.yaml")
         lines = ["/joint_states:"]
         lines += self._qos_block("best_effort", "volatile", 100)
         lines.append("/clock:")
@@ -1154,10 +1210,13 @@ class FakePrintHead(Node):
         # MoveIt offers this topic as volatile. Transient-local records nothing.
         lines.append("/monitored_planning_scene:")
         lines += self._qos_block("reliable", "volatile", 10)
+        for topic in extra_topics or ():
+            lines.append(f"{topic}:")
+            lines += self._qos_block("reliable", "volatile", 50)
         lines.append("")
         with open(qos_path, "w", encoding="utf-8") as handle:
             handle.write("\n".join(lines))
-        log_path = os.path.join(report_dir, "bag_record.log")
+        log_path = os.path.join(report_dir, f"{bag_name}_record.log")
         self._loop_bag_log_path = log_path
         self._loop_bag_log = open(log_path, "w", encoding="utf-8", buffering=1)
         self._loop_bag_dir = bag_dir
@@ -1178,6 +1237,7 @@ class FakePrintHead(Node):
             "/coopfab/commanded_tcp_speed",
             "/coopfab/print_status",
             "/monitored_planning_scene",
+            *(extra_topics or ()),
         ]
         if shutil.which("stdbuf"):
             command = ["stdbuf", "-oL", "-eL", *command]
@@ -2543,7 +2603,7 @@ class FakePrintHead(Node):
                 raise RuntimeError("overhang was admitted without support")
             self._spin(0.4)
             span = joint_span_rad(start, self._arm_joint_positions())
-            document = build_refusal_report(
+            document = build_overhang_refusal(
                 self._paired,
                 span,
                 support,
@@ -2591,6 +2651,932 @@ class FakePrintHead(Node):
             self._track_clearance = False
             self._stop_loop_bag()
 
+    def _on_tool_event(self, event):
+        self._publish(format_tool_event(event))
+        if event.get("kind") != "verify":
+            return
+        seated = "true" if event.get("seated") else "false"
+        ok = "true" if event.get("ok") else "false"
+        injected = event.get("injected") or "none"
+        msg = String()
+        msg.data = (
+            f"arm={event.get('arm')} expected={event.get('expected')} "
+            f"tool_id={event.get('tool_id')} seated={seated} ok={ok} injected={injected}"
+        )
+        self._seat_pub.publish(msg)
+
+    def _with_left(self, left_joints):
+        merged = dict(self._pos)
+        merged.update(left_joints)
+        return merged
+
+    def _left_only(self, joints):
+        return {name: float(joints[name]) for name in arm_joint_names("left")}
+
+    def _fk_link_pose(self, link, joints):
+        # Left-arm FK does not depend on the peer joints. Keying on the
+        # whole state misses the cache whenever the other arm jitters.
+        key = (
+            link,
+            tuple(
+                (name, round(float(joints[name]), 5))
+                for name in arm_joint_names("left")
+                if name in joints
+            ),
+        )
+        cached = self._fk_pose_cache.get(key)
+        if cached is not None:
+            return cached
+        points, orientations = self._fk([link], joints)
+        pose = (points[link], orientations[link])
+        self._fk_pose_cache[key] = pose
+        return pose
+
+    def _tip_of(self, joints, offset):
+        origin, quat = self._fk_link_pose("left_gripper_frame_link", joints)
+        return tool_tip(origin, quat, offset), origin, quat
+
+    def _measured_gripper_pose(self, side):
+        """Gripper-frame origin and quaternion from the nozzle TF, else FK."""
+        try:
+            transform = self._tf.lookup_transform(
+                "world", f"{side}_nozzle_tcp", rclpy.time.Time()
+            )
+        except Exception:
+            transform = None
+        if transform is None:
+            return self._fk_link_pose(f"{side}_gripper_frame_link", self._pos)
+        trans = transform.transform.translation
+        rot = transform.transform.rotation
+        quat = (rot.x, rot.y, rot.z, rot.w)
+        nozzle = (trans.x, trans.y, trans.z)
+        back = rotate_vector(quat, (0.0, 0.0, -NOZZLE_PLACEHOLDER_OFFSET_Z_M))
+        origin = tuple(nozzle[index] + back[index] for index in range(3))
+        return origin, quat
+
+    def _measured_tool_tip(self, side, tool_name):
+        origin, quat = self._measured_gripper_pose(side)
+        return tool_tip(origin, quat, tool_offset(tool_name))
+
+    def _tool_dq(self, joints, offset, delta):
+        names = arm_joint_names("left")
+        current, _origin, _quat = self._tip_of(joints, offset)
+        columns = []
+        for name in names:
+            bumped = dict(joints)
+            bumped[name] = clip_joint(name, joints[name] + 1e-3)
+            actual_eps = bumped[name] - joints[name]
+            if abs(actual_eps) < 1e-8:
+                bumped[name] = clip_joint(name, joints[name] - 1e-3)
+                actual_eps = bumped[name] - joints[name]
+            if abs(actual_eps) < 1e-8:
+                columns.append((0.0, 0.0, 0.0))
+                continue
+            point, _origin, _quat = self._tip_of(bumped, offset)
+            columns.append(
+                tuple((point[index] - current[index]) / actual_eps for index in range(3))
+            )
+        return min_norm_dq(columns, delta)
+
+    def _lift_to(self, seat_joints, offset, lift):
+        """Joint pose whose tool tip is ``lift`` metres above the seat. No motion."""
+        joints = self._with_left(seat_joints)
+        start, _origin, _quat = self._tip_of(joints, offset)
+        target = (start[0], start[1], start[2] + float(lift))
+        names = arm_joint_names("left")
+        achieved = start
+        for _step in range(16):
+            current, _origin, _quat = self._tip_of(joints, offset)
+            if _dist(current, target) <= 0.002:
+                achieved = current
+                break
+            delta = tuple(target[index] - current[index] for index in range(3))
+            norm = _dist(delta, (0.0, 0.0, 0.0))
+            if norm > 0.005:
+                delta = tuple(value * (0.005 / norm) for value in delta)
+            step = self._tool_dq(joints, offset, delta)
+            peak = max(abs(value) for value in step) if step else 0.0
+            if peak > 0.25:
+                step = tuple(value * (0.25 / peak) for value in step)
+            trial = dict(joints)
+            for name, inc in zip(names, step):
+                trial[name] = clip_joint(name, joints[name] + inc)
+            actual, _origin, _quat = self._tip_of(trial, offset)
+            if _dist(actual, target) > _dist(achieved, target) - 0.0004:
+                break
+            if in_band(actual):
+                break
+            joints = trial
+            achieved = actual
+        return self._left_only(joints), achieved, _dist(achieved, target)
+
+    def _tool_walk(self, start, end, seed, offset):
+        """In-band walk of a tool tip. Samples are left-arm joint maps."""
+        length = _dist(start, end)
+        steps = max(1, int(math.ceil(length / 0.002)))
+        joints = self._with_left(seed)
+        names = arm_joint_names("left")
+        samples = [self._left_only(joints)]
+        achieved = start
+        for index in range(1, steps + 1):
+            target = _lerp(start, end, index / float(steps))
+            current, _origin, _quat = self._tip_of(joints, offset)
+            delta = tuple(target[axis] - current[axis] for axis in range(3))
+            if (
+                _dist(current, target) <= 0.0015
+                and dist_to_segment(current, start, end) <= 0.0006
+                and in_band(current)
+            ):
+                samples.append(self._left_only(joints))
+                achieved = current
+                continue
+            step = self._tool_dq(joints, offset, delta)
+            peak = max(abs(value) for value in step) if step else 0.0
+            if peak > 0.2:
+                step = tuple(value * (0.2 / peak) for value in step)
+            trial = dict(joints)
+            for name, inc in zip(names, step):
+                trial[name] = clip_joint(name, joints[name] + inc)
+            actual, _origin, _quat = self._tip_of(trial, offset)
+            # 0.6 mm keeps the planned tip inside the frozen 1.7 mm segment
+            # gate after ordinary controller lag. It is not a new budget.
+            if not in_band(actual) or dist_to_segment(actual, start, end) > 0.0006:
+                break
+            if _dist(actual, end) > _dist(achieved, end) - 0.0005:
+                break
+            joints = trial
+            samples.append(self._left_only(joints))
+            achieved = actual
+        return samples, achieved
+
+    def _apply_scene(self, scene):
+        scene.is_diff = True
+        request = ApplyPlanningScene.Request()
+        request.scene = scene
+        response = self._call(self._scene_client, request, 30.0)
+        if not response.success:
+            raise RuntimeError("planning scene diff was rejected")
+
+    def _scene_ids(self):
+        request = GetPlanningScene.Request()
+        request.components.components = (
+            PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS
+            | PlanningSceneComponents.WORLD_OBJECT_NAMES
+        )
+        response = self._call(self._scene_get, request, 30.0)
+        attached = [
+            item.object.id for item in response.scene.robot_state.attached_collision_objects
+        ]
+        world = [item.id for item in response.scene.world.collision_objects]
+        return attached, world
+
+    def _remove_world_ids(self, object_ids):
+        _attached, world = self._scene_ids()
+        pending = [
+            object_id for object_id in object_ids if object_id and object_id in world
+        ]
+        if not pending:
+            return
+        objects = []
+        for object_id in pending:
+            item = CollisionObject()
+            item.header.frame_id = "world"
+            item.id = object_id
+            item.operation = CollisionObject.REMOVE
+            objects.append(item)
+            self._loop_object_ids = [kept for kept in self._loop_object_ids if kept != object_id]
+        scene = PlanningScene()
+        scene.world.collision_objects = objects
+        self._apply_scene(scene)
+
+    def _add_oriented_box(self, object_id, size, center, quaternion):
+        primitive = SolidPrimitive()
+        primitive.type = SolidPrimitive.BOX
+        primitive.dimensions = [float(value) for value in size]
+        pose = Pose()
+        pose.position.x = float(center[0])
+        pose.position.y = float(center[1])
+        pose.position.z = float(center[2])
+        pose.orientation.x = float(quaternion[0])
+        pose.orientation.y = float(quaternion[1])
+        pose.orientation.z = float(quaternion[2])
+        pose.orientation.w = float(quaternion[3])
+        item = CollisionObject()
+        item.header.frame_id = "world"
+        item.id = object_id
+        item.primitives = [primitive]
+        item.primitive_poses = [pose]
+        item.operation = CollisionObject.ADD
+        scene = PlanningScene()
+        scene.world.collision_objects = [item]
+        self._apply_scene(scene)
+        self._publish(f"scene_object id={object_id}")
+
+    def _attach_tool(self, arm, tool):
+        offset = tool_offset(tool)
+        primitive = SolidPrimitive()
+        primitive.type = SolidPrimitive.BOX
+        primitive.dimensions = [float(value) for value in TOOLS[tool]["box_m"]]
+        pose = Pose()
+        pose.position.x = float(offset[0])
+        pose.position.y = float(offset[1])
+        pose.position.z = float(offset[2])
+        pose.orientation.w = 1.0
+        link = f"{arm}_gripper_frame_link"
+        item = CollisionObject()
+        item.header.frame_id = link
+        item.id = object_id(tool)
+        item.primitives = [primitive]
+        item.primitive_poses = [pose]
+        item.operation = CollisionObject.ADD
+        attached = AttachedCollisionObject()
+        attached.link_name = link
+        attached.object = item
+        attached.touch_links = touch_links(arm)
+        # Placeholder box. Weight 0 is not a measured tool mass.
+        attached.weight = 0.0
+        scene = PlanningScene()
+        scene.robot_state.is_diff = True
+        scene.robot_state.attached_collision_objects = [attached]
+        # Do not also REMOVE the world id in this diff. MoveIt applies the
+        # attached object first and already drops the same-id world object.
+        # A following REMOVE of that id makes the whole diff fail.
+        self._apply_scene(scene)
+        self._publish(f"tool attach arm={arm} id={object_id(tool)}")
+
+    def _detach_tool(self, arm, tool):
+        link = f"{arm}_gripper_frame_link"
+        item = CollisionObject()
+        item.id = object_id(tool)
+        item.operation = CollisionObject.REMOVE
+        attached = AttachedCollisionObject()
+        attached.link_name = link
+        attached.object = item
+        scene = PlanningScene()
+        scene.robot_state.is_diff = True
+        scene.robot_state.attached_collision_objects = [attached]
+        self._apply_scene(scene)
+        # Detach puts the body back in the world. A second diff deletes it.
+        # Place, when wanted, adds the bay copy after this returns.
+        self._remove_world_ids([object_id(tool)])
+        self._publish(f"tool detach arm={arm} id={object_id(tool)}")
+
+    def _place_tool(self, tool):
+        spec = self._bays[tool]
+        self._add_oriented_box(
+            object_id(tool),
+            TOOLS[tool]["box_m"],
+            spec["seat_tip"],
+            spec["seat_quat"],
+        )
+
+    def _tool_scene(self, op, tool):
+        self._publish(f"tool scene op={op} tool={tool}")
+        if op == "detach":
+            self._detach_tool("left", tool)
+        elif op == "place":
+            self._place_tool(tool)
+        elif op == "unplace":
+            self._remove_world_ids([object_id(tool)])
+        elif op == "attach":
+            self._attach_tool("left", tool)
+        elif op == "detach_untrusted":
+            self._detach_tool("left", tool)
+        else:
+            raise RuntimeError(f"unknown tool scene op {op}")
+
+    def _clear_tool_objects(self):
+        attached, world = self._scene_ids()
+        for name in TOOLS:
+            if object_id(name) in attached:
+                self._detach_tool("left", name)
+        remove = [
+            item
+            for item in world
+            if item == RACK_ID or item.startswith("tool_")
+        ]
+        self._remove_world_ids(remove)
+
+    def _install_initial_scene(self):
+        """Rack, print_head in its bay, gripper attached. No joint goal."""
+        self._clear_tool_objects()
+        self._remove_loop_objects()
+        size, center = self._rack
+        self._add_box(RACK_ID, size, center)
+        self._loop_object_ids = [item for item in self._loop_object_ids if item != RACK_ID]
+        self._place_tool("print_head")
+        self._attach_tool("left", "gripper")
+
+    def _state_is_valid(self, left_joints):
+        return self._valid(self._with_left(left_joints))
+
+    def _bays_valid(self, bays):
+        """Goal states for release, pick, and depart. Restores the initial scene."""
+        self._bays = bays
+        self._install_initial_scene()
+        if not self._state_is_valid(bays["gripper"]["approach_joints"]):
+            return False
+        if not self._state_is_valid(bays["gripper"]["seat_joints"]):
+            return False
+        self._detach_tool("left", "gripper")
+        self._place_tool("gripper")
+        if not self._state_is_valid(bays["gripper"]["approach_joints"]):
+            self._install_initial_scene()
+            return False
+        if not self._state_is_valid(bays["print_head"]["approach_joints"]):
+            self._install_initial_scene()
+            return False
+        self._remove_world_ids([object_id("print_head")])
+        if not self._state_is_valid(bays["print_head"]["seat_joints"]):
+            self._install_initial_scene()
+            return False
+        self._attach_tool("left", "print_head")
+        depart_ok = self._state_is_valid(bays["print_head"]["approach_joints"])
+        self._install_initial_scene()
+        return depart_ok
+
+    def _dock_rows(self):
+        rows = {name: [] for name in TOOLS}
+        values = dock_search_values()
+        self._publish(f"tool search samples={len(values)}")
+        for index, sample in enumerate(values):
+            joints = arm_joint_map("left", sample)
+            full = self._with_left(joints)
+            try:
+                origin, quat = self._fk_link_pose("left_gripper_frame_link", full)
+            except RuntimeError as exc:
+                self._publish(f"tool search fk_skip {exc}")
+                continue
+            for name in TOOLS:
+                tip = tool_tip(origin, quat, tool_offset(name))
+                if not dock_tip_ok(tip, lift=DOCK_LIFTS_M[0], strict=True):
+                    continue
+                rows[name].append(
+                    {
+                        "tip": tip,
+                        "quat": quat,
+                        "joints": joints,
+                    }
+                )
+            if index % 40 == 0:
+                self._publish(
+                    f"tool search index={index} gripper_rows={len(rows['gripper'])} "
+                    f"print_rows={len(rows['print_head'])}"
+                )
+        return rows
+
+    def _pair_bays(self, gripper_row, print_row):
+        bays = {}
+        for name, row in (("gripper", gripper_row), ("print_head", print_row)):
+            offset = tool_offset(name)
+            chosen = None
+            for lift in DOCK_LIFTS_M:
+                try:
+                    joints, tip, residual = self._lift_to(row["joints"], offset, lift)
+                except RuntimeError as exc:
+                    self._publish(f"tool lift skip bay={name} {exc}")
+                    continue
+                if residual > 0.008 or in_band(tip) or not dock_tip_ok(tip, lift=0.0, strict=False):
+                    continue
+                chosen = (joints, tip, lift)
+                break
+            if chosen is None:
+                return None
+            joints, tip, lift = chosen
+            bays[name] = {
+                "seat_joints": row["joints"],
+                "seat_tip": row["tip"],
+                "seat_quat": row["quat"],
+                "approach_joints": joints,
+                "approach_tip": tip,
+                "lift_m": lift,
+            }
+        return bays
+
+    def _select_dock(self):
+        rows = self._dock_rows()
+        left_tip = self._measured_tcp("left")
+        right_tip = self._measured_tcp("right")
+        pairs = rank_bay_pairs(
+            rows["gripper"],
+            rows["print_head"],
+            left_tip=left_tip,
+            right_tip=right_tip,
+            limit=6,
+        )
+        self._publish(
+            f"tool search gripper_rows={len(rows['gripper'])} "
+            f"print_rows={len(rows['print_head'])} pairs={len(pairs)}"
+        )
+        for index, (gripper_row, print_row) in enumerate(pairs):
+            bays = self._pair_bays(gripper_row, print_row)
+            if bays is None:
+                self._publish(f"tool pair index={index} lift=none")
+                continue
+            size, center = rack_geometry(bays["gripper"]["seat_tip"], bays["print_head"]["seat_tip"])
+            self._rack = (size, center)
+            if not self._bays_valid(bays):
+                self._publish(f"tool pair index={index} valid=false")
+                continue
+            self._publish(
+                f"tool pair index={index} valid=true "
+                f"gripper_lift_m={bays['gripper']['lift_m']:.3f} "
+                f"print_lift_m={bays['print_head']['lift_m']:.3f}"
+            )
+            return bays
+        return None
+
+    def _dock_document(self):
+        if not self._bays or not self._rack:
+            return None
+        size, center = self._rack
+
+        def _bay(name):
+            spec = self._bays[name]
+            return {
+                "seat_m": [round(float(value), 6) for value in spec["seat_tip"]],
+                "approach_m": [round(float(value), 6) for value in spec["approach_tip"]],
+                "lift_m": round(float(spec["lift_m"]), 6),
+                "object_id": object_id(name),
+            }
+
+        return {
+            "label": "placeholder",
+            "note": PLACEHOLDER_NOTE,
+            "rack_id": RACK_ID,
+            "rack_size_m": [round(float(value), 6) for value in size],
+            "rack_center_m": [round(float(value), 6) for value in center],
+            "bays": {name: _bay(name) for name in TOOLS},
+        }
+
+    def _move_left(self, goal):
+        if self._near(goal, ARRIVE_JOINT_TOL_RAD) and self._peak_vel("left") <= VEL_STOP_RAD_S:
+            return
+        self._plan_to_joints("left", goal)
+
+    def _tool_move(self, step, bay):
+        spec = self._bays[bay]
+        if step in ("approach", "clear", "depart"):
+            goal = spec["approach_joints"]
+            target = spec["approach_tip"]
+        elif step == "seat":
+            goal = spec["seat_joints"]
+            target = spec["seat_tip"]
+        else:
+            raise RuntimeError(f"unknown tool move {step}")
+        self._publish(f"tool move step={step} bay={bay}")
+        self._move_left(goal)
+        if step not in ("approach", "seat"):
+            return
+        # The park stop is 0.05 rad/s. Sample the tip only after the joints
+        # are still inside the 0.001 rad box and much quieter, so the error
+        # is the settled pose rather than a snapshot on the way through.
+        self._wait_pred(
+            lambda: (
+                self._near(goal, ARRIVE_JOINT_TOL_RAD)
+                and self._peak_vel("left") <= 0.005
+            ),
+            15.0,
+            lambda: (
+                f"tool {step} bay={bay} did not settle "
+                f"(joint_err_rad={self._max_joint_err(goal):.4f} "
+                f"peak_vel_rad_s={self._peak_vel('left'):.4f})"
+            ),
+        )
+        tip = self._measured_tool_tip("left", bay)
+        error = _dist(tip, target)
+        self._publish(
+            f"tool error step={step} bay={bay} error_m={error:.6f} "
+            f"joint_err_rad={self._max_joint_err(goal):.4f} "
+            f"peak_vel_rad_s={self._peak_vel('left'):.4f}"
+        )
+        if step == "approach":
+            self._approach_errors.append(error)
+        else:
+            self._seat_errors.append(error)
+
+    def _tool_dir(self, mode):
+        report_dir = self._loop_dir(mode)
+        os.makedirs(report_dir, exist_ok=True)
+        self._tool_report_dir = report_dir
+        self._tool_report_path = os.path.join(report_dir, "report.json")
+        return report_dir
+
+    def _write_tool_files(self, document, result, executed_path, follow_up_bag=None):
+        report_dir = self._tool_report_dir
+        self._write_json(self._tool_report_path, document)
+        manifest = build_tool_manifest(
+            read_commit(REPO),
+            result,
+            getattr(self, "_loop_bag_dir", None),
+            self._changer,
+            executed_path,
+            follow_up_bag=follow_up_bag,
+            dock=self._dock_document(),
+        )
+        self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
+        return self._tool_report_path
+
+    def _run_tool_setup(self):
+        """Place the placeholder dock and mount the gripper. No trajectory."""
+        try:
+            self._activate_arm("left")
+            self._approach_errors = []
+            self._seat_errors = []
+            self._changer = ToolChanger(on_event=self._on_tool_event)
+            self._changer.set_mounted("left", "none")
+            self._changer.set_mounted("right", "none")
+            bays = self._select_dock()
+            if bays is None:
+                raise RuntimeError("no reachable placeholder dock pair outside the band")
+            self._bays = bays
+            self._install_initial_scene()
+            self._changer.set_mounted("left", "gripper")
+            self._changer.set_mounted("right", "none")
+            attached, world = self._scene_ids()
+            if object_id("gripper") not in attached:
+                raise RuntimeError(f"gripper did not attach: {attached}")
+            if object_id("print_head") not in world or RACK_ID not in world:
+                raise RuntimeError(f"dock scene missing objects: {world}")
+            seat = bays["gripper"]["seat_tip"]
+            other = bays["print_head"]["seat_tip"]
+            self._publish(
+                "tool setup ready "
+                f"mounted=gripper rack={RACK_ID} "
+                f"gripper_x={seat[0]:.4f} gripper_y={seat[1]:.4f} gripper_z={seat[2]:.4f} "
+                f"print_x={other[0]:.4f} print_y={other[1]:.4f} print_z={other[2]:.4f}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self._publish(f"tool setup failed reason={type(exc).__name__}: {exc}")
+
+    def _run_tool_refuse(self):
+        """Check S. Refuse a print_head task while the gripper is mounted."""
+        report_dir = self._tool_dir("s")
+        try:
+            self._loop_goals = 0
+            self._count_loop_goals = False
+            self._start_loop_bag(report_dir, extra_topics=(SEAT_TOPIC,))
+            start = self._arm_joint_positions()
+            result = execute_task(
+                self._changer,
+                "left",
+                "print_head",
+                lambda step, tool: (_ for _ in ()).throw(
+                    RuntimeError(f"refused task moved step={step} tool={tool}")
+                ),
+            )
+            if not result["refused"] or result["moved"]:
+                raise RuntimeError(f"wrong-tool task was not refused: {result}")
+            self._spin(0.4)
+            span = joint_span_rad(start, self._arm_joint_positions())
+            document = build_tool_refusal(
+                self._changer,
+                "print_head",
+                result["reason"],
+                span,
+                self._loop_goals,
+            )
+            self._write_tool_files(document, "pass" if document["pass"] else "fail", "none")
+            self._stop_loop_bag()
+            span_text = "na" if span is None else f"{span:.6f}"
+            self._publish(
+                "S refused "
+                f"arm=left required=print_head mounted={self._changer.mounted['left']} "
+                f"reason={result['reason']} goals={self._loop_goals} "
+                f"joint_span_rad={span_text} report={self._tool_report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = self._tool_report_path
+            if not os.path.isfile(report_path):
+                self._write_json(report_path, {"pass": False, "status": "error", "check": "S"})
+            self._stop_loop_bag()
+            self._publish(
+                "S refused arm=left required=print_head mounted=na reason=error "
+                f"goals={self._loop_goals} joint_span_rad=na report={report_path}"
+            )
+            self._publish(f"tool error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._stop_loop_bag()
+
+    def _finish_tool_segment(self):
+        """Short in-band line on the mounted print_head TCP."""
+        offset = tool_offset("print_head")
+        found = None
+        for values in sample_joint_values("left"):
+            seed = arm_joint_map("left", values)
+            full = self._with_left(seed)
+            try:
+                tip, _origin, _quat = self._tip_of(full, offset)
+            except RuntimeError:
+                continue
+            found_axis = None
+            for axis_name in AXES:
+                chosen = segment_from(tip, prefer_length=LINE_LENGTH_M, axis=axis_name)
+                if chosen is None:
+                    continue
+                end, _length, axis = chosen
+                samples, achieved = self._tool_walk(tip, end, seed, offset)
+                if _dist(tip, achieved) + 1e-6 < MIN_LINE_M or len(samples) < 2:
+                    continue
+                if not in_band(tip) or not in_band(achieved):
+                    continue
+                found_axis = axis
+                break
+            if found_axis is None:
+                continue
+            found = {"seed": seed, "axis": found_axis}
+            break
+        if found is None:
+            raise RuntimeError("print_head TCP has no in-band segment")
+        self._publish("tool segment moving to seed")
+        self._move_left(found["seed"])
+        arrived = self._left_only(self._pos)
+        start = self._measured_tool_tip("left", "print_head")
+        ranked = [found["axis"]] + [name for name in AXES if name != found["axis"]]
+        picked = None
+        for axis_name in ranked:
+            chosen = segment_from(start, prefer_length=LINE_LENGTH_M, axis=axis_name)
+            if chosen is None:
+                continue
+            end, _length, axis = chosen
+            samples, achieved = self._tool_walk(start, end, arrived, offset)
+            samples = self._accepted_prefix("left", [self._with_left(item) for item in samples])
+            samples = [self._left_only(item) for item in samples]
+            if len(samples) >= 2:
+                achieved = self._tip_of(self._with_left(samples[-1]), offset)[0]
+            achieved_length = _dist(start, achieved)
+            if (
+                achieved_length + 1e-6 < MIN_LINE_M
+                or len(samples) < 2
+                or not in_band(start)
+                or not in_band(achieved)
+            ):
+                continue
+            picked = (samples, achieved, axis, achieved_length)
+            break
+        if picked is None:
+            raise RuntimeError(f"print_head tip has no chord-limited segment at {start}")
+        samples, achieved, axis, achieved_length = picked
+        nozzle = self._lookup_tcp("left")
+        if nozzle is None:
+            nozzle = self._fk_nozzle("left", self._pos)
+        trajectory = self._joints_trajectory("left", samples)
+        duration = max(achieved_length / PRINT_SPEED_M_S, 2.0)
+        self._retime(trajectory, duration)
+        self._publish(
+            "tool segment "
+            f"length_m={achieved_length:.4f} axis={axis} "
+            f"x0={start[0]:.4f} y0={start[1]:.4f} z0={start[2]:.4f} "
+            f"x1={achieved[0]:.4f} y1={achieved[1]:.4f} z1={achieved[2]:.4f}"
+        )
+        errors = self._stamp_and_send(
+            "left",
+            trajectory,
+            deposit=True,
+            segment=(start, achieved),
+            fault_watch=None,
+            measure=lambda side: self._measured_tool_tip(side, "print_head"),
+        )
+        peak = max(errors) if errors else float("inf")
+        rms = (
+            math.sqrt(sum(value * value for value in errors) / len(errors))
+            if errors
+            else float("inf")
+        )
+        self._publish(
+            f"tool segment done samples={len(errors)} peak_m={peak:.6f} rms_m={rms:.6f}"
+        )
+        return {
+            "peak_m": peak,
+            "rms_m": rms,
+            "samples": len(errors),
+            "length_m": achieved_length,
+            "in_band": True,
+            "start_tip_m": start,
+            "start_nozzle_m": nozzle,
+        }
+
+    def _run_tool_swap(self):
+        """Check R. Swap gripper for print_head, then trace a short segment."""
+        report_dir = self._tool_dir("r")
+        try:
+            if self._bays is None:
+                raise RuntimeError("tool dock is not set up")
+            self._loop_goals = 0
+            self._count_loop_goals = True
+            self._approach_errors = []
+            self._seat_errors = []
+            self._activate_arm("left")
+            self._start_loop_bag(report_dir, extra_topics=(SEAT_TOPIC,))
+            result = execute_swap(
+                self._changer,
+                "left",
+                "print_head",
+                self._tool_move,
+                self._tool_scene,
+            )
+            if not result["ok"]:
+                raise RuntimeError(f"swap failed: {result}")
+            tracking = self._finish_tool_segment()
+            attached, _world = self._scene_ids()
+            attached_id = object_id("print_head") if object_id("print_head") in attached else None
+            document = build_swap_report(
+                self._changer,
+                result["steps"],
+                self._approach_errors,
+                self._seat_errors,
+                tracking,
+                attached_id,
+                self._dock_document(),
+                self._loop_goals,
+            )
+            document["scene_attached_ids"] = attached
+            self._write_tool_files(
+                document,
+                "pass" if document["pass"] else "fail",
+                "tool_swap",
+            )
+            self._stop_loop_bag()
+            sequence = document["sequence"]
+            self._publish(
+                "R done "
+                f"pass={'true' if document['pass'] else 'false'} "
+                f"status={document['status']} mounted={self._changer.mounted['left']} "
+                f"attached={attached_id or 'none'} "
+                f"approach_m={document['approach_error_m']} seat_m={document['seat_error_m']} "
+                f"peak_m={document['tracking']['peak_m']} rms_m={document['tracking']['rms_m']} "
+                f"samples={document['tracking']['samples']} goals={self._loop_goals} "
+                f"approaches={sequence['approaches']} seats={sequence['seats']} "
+                f"docks={sequence['docks']} undocks={sequence['undocks']} "
+                f"verifies={sequence['verifications']} departs={sequence['departs']} "
+                f"report={self._tool_report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = self._tool_report_path
+            if not os.path.isfile(report_path):
+                self._write_json(
+                    report_path,
+                    {"pass": False, "status": "error", "check": "R", "fault": None},
+                )
+            self._stop_loop_bag()
+            self._publish(
+                "R done pass=false status=error mounted=na attached=none "
+                "approach_m=na seat_m=na peak_m=na rms_m=na samples=0 goals="
+                f"{self._loop_goals} approaches=0 seats=0 docks=0 undocks=0 "
+                f"verifies=0 departs=0 report={report_path}"
+            )
+            self._publish(f"tool error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._stop_loop_bag()
+
+    def _run_tool_fault(self):
+        """Check T, first half. A seat mismatch halts with mounted_tool unknown."""
+        report_dir = self._tool_dir("t")
+        try:
+            if self._bays is None:
+                raise RuntimeError("tool dock is not set up")
+            if self._changer.mounted.get("left") != "print_head":
+                raise RuntimeError(
+                    f"fault swap expected print_head mounted, saw {self._changer.mounted.get('left')}"
+                )
+            self._loop_goals = 0
+            self._count_loop_goals = True
+            self._approach_errors = []
+            self._seat_errors = []
+            self._activate_arm("left")
+            self._start_loop_bag(report_dir, extra_topics=(SEAT_TOPIC,))
+            result = execute_swap(
+                self._changer,
+                "left",
+                "gripper",
+                self._tool_move,
+                self._tool_scene,
+                inject="mismatch",
+            )
+            if result.get("status") != "fault":
+                raise RuntimeError(f"seat fault was not raised: {result}")
+            if self._changer.mounted.get("left") != "unknown":
+                raise RuntimeError(f"mounted tool is {self._changer.mounted.get('left')}")
+            attached, world = self._scene_ids()
+            document = build_fault_report(
+                self._changer,
+                result["steps"],
+                self._loop_goals,
+                self._dock_document(),
+            )
+            document["scene_attached_ids"] = attached
+            document["scene_world_ids"] = world
+            self._tool_follow_bag = None
+            self._write_tool_files(document, "fail", "tool_swap")
+            self._stop_loop_bag()
+            self._publish(
+                "T halted "
+                f"arm=left mounted={self._changer.mounted['left']} "
+                f"reason={result['reason']} departed=false "
+                f"goals={self._loop_goals} report={self._tool_report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = self._tool_report_path
+            if report_path and not os.path.isfile(report_path):
+                self._write_json(
+                    report_path,
+                    {
+                        "pass": False,
+                        "status": "error",
+                        "check": "T",
+                        "fault": None,
+                        "mounted_tool": {"left": self._changer.mounted.get("left")},
+                    },
+                )
+            self._stop_loop_bag()
+            self._publish(
+                "T halted arm=left mounted=na reason=error departed=na "
+                f"goals={self._loop_goals} report={report_path}"
+            )
+            self._publish(f"tool error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._stop_loop_bag()
+
+    def _run_tool_fault_follow(self):
+        """Check T, second half. The follow-up task is refused with no motion."""
+        report_dir = self._tool_report_dir
+        try:
+            if report_dir is None or not os.path.isfile(self._tool_report_path):
+                raise RuntimeError("fault report is missing")
+            self._loop_goals = 0
+            self._count_loop_goals = False
+            follow_dir_name = "follow_up_bag"
+            self._start_loop_bag(
+                report_dir,
+                extra_topics=(SEAT_TOPIC,),
+                bag_name=follow_dir_name,
+            )
+            start = self._arm_joint_positions()
+            result = execute_task(
+                self._changer,
+                "left",
+                "print_head",
+                lambda step, tool: (_ for _ in ()).throw(
+                    RuntimeError(f"fault follow-up moved step={step} tool={tool}")
+                ),
+            )
+            self._spin(0.4)
+            span = joint_span_rad(start, self._arm_joint_positions())
+            with open(self._tool_report_path, encoding="utf-8") as handle:
+                document = json.load(handle)
+            add_follow_up(
+                document,
+                result["reason"],
+                result["refused"],
+                span,
+                self._loop_goals,
+            )
+            document["events"] = self._changer.events()
+            document["mounted_tool"] = {
+                "left": self._changer.mounted["left"],
+                "right": self._changer.mounted["right"],
+            }
+            follow_bag = self._loop_bag_dir
+            self._write_json(self._tool_report_path, document)
+            self._stop_loop_bag()
+            manifest = build_tool_manifest(
+                read_commit(REPO),
+                "fail",
+                os.path.join(report_dir, "bag"),
+                self._changer,
+                "tool_swap",
+                follow_up_bag=follow_bag,
+                dock=self._dock_document(),
+            )
+            self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
+            span_text = "na" if span is None else f"{span:.6f}"
+            self._publish(
+                "T refused "
+                f"arm=left required=print_head mounted={self._changer.mounted['left']} "
+                f"reason={result['reason']} refused={'true' if result['refused'] else 'false'} "
+                f"goals={self._loop_goals} joint_span_rad={span_text} "
+                f"report={self._tool_report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self._stop_loop_bag()
+            self._publish(
+                "T refused arm=left required=print_head mounted=na reason=error "
+                f"refused=false goals={self._loop_goals} joint_span_rad=na "
+                f"report={self._tool_report_path}"
+            )
+            self._publish(f"tool error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._stop_loop_bag()
+
     def run(self):
         self._wait_ready()
         self._publish("ready")
@@ -2631,6 +3617,16 @@ class FakePrintHead(Node):
                 self._run_overhang("o")
             elif command == "start_p":
                 self._run_overhang("p")
+            elif command == "start_tool_setup":
+                self._run_tool_setup()
+            elif command == "start_s":
+                self._run_tool_refuse()
+            elif command == "start_r":
+                self._run_tool_swap()
+            elif command == "start_t":
+                self._run_tool_fault()
+            elif command == "start_t_follow":
+                self._run_tool_fault_follow()
 
 
 def main(args=None):
