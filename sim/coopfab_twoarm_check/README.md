@@ -68,7 +68,23 @@ Check G's Cartesian tolerance is a budget measured in this sim: peak 1.7 mm and 
 
 The JSON report is a simulated geometric check: `check_kind` is `simulated_geometric_check` and `camera_inspection` is false. The tolerance is sim-derived from this Gazebo cell. It is not a camera inspection and not a hardware spec.
 
-Checks I, J, and K run in the Gazebo launch test after F–H. I requires the report to pass. J rejects an unreachable plate before any trajectory goal. K drops the simulated extrusion rate and requires the report to fail. Checks A–H, including check G's arrival, keep their budgets. `launch/headless.launch.py` is still the mock-hardware default.
+Checks I, J, and K run in the Gazebo launch test after F–H. I requires the report to pass. J rejects an unreachable plate before any trajectory goal. The launch test measures the arm-joint span on its own `/joint_states` subscription and reads the same span back out of the loop bag. `goals=0` is recorded and is not that proof. The bag recorder is waited on until it subscribes to `/joint_states`. K drops the simulated extrusion rate and requires the report to fail. Checks A–H, including check G's arrival, keep their budgets. `launch/headless.launch.py` is still the mock-hardware default.
+
+## Cooperative print (simulated)
+
+Checks L, M, and N run in the same Gazebo test after K. Mock bringup stays the default.
+
+The part is a small script-generated plate inside the shared band. `coop.py` builds an interlocking seam of rectangular tabs: each tab crosses the seam, and the next layer shifts the tabs by half a pitch. This is our generator. NoodlePrint (ASME Journal of Manufacturing Science and Engineering 147(6):061002, 2025) is the citation for an interlocking boundary. It is not a claim of that paper's geometry or strength. The seam parameters, including that citation and `parity: not_claimed`, are written on the run manifest. Slic3r still slices the plate so the pinned slicer stays on the manifest. The executed path is the generator (`executed_path: seam_generator`), not the slicer polyline.
+
+The print head is the zone-lock coordinator. It grants the shared band to one arm only while the other nozzle is outside, and it logs every `lock grant` and `lock release`. A nozzle in the band without holding the lock, or both nozzles in the band, is a violation. A refused command is not a violation.
+
+The placeholder bed stays in the planning scene for approaches that start outside the band. At nozzle height the gripper mesh intersects that box, so a departure temporarily removes it, plans to the ready pose, and puts the box back. A resume that is already in the band uses the Jacobian walker instead of a MoveIt plan from the print pose.
+
+The scheduler is the same cell list. On check M the test deactivates `right_joint_trajectory_controller` while the left nozzle is extruding in the band. The left arm stops. Reachable unfinished cells are printed by the left arm. A cell outside the band is marked failed, because the Jacobian walker will not leave the band.
+
+Check N, before L, holds the lock for the left arm and commands a right-arm target inside the band. The coordinator refuses it and sends no trajectory. The pass proof is the joint span, as in check J.
+
+The nozzle-nozzle clearance gate is 0.10 m and the no-motion joint gate is 0.01 rad (`CLEARANCE_THRESHOLD_M`, `NO_MOTION_JOINT_SPAN_RAD` in `coop.py`). Both are sim-derived from this Gazebo cell: the first cooperative print's minimum nozzle gap was 0.2147 m, and checks J and N moved at most 8e-6 rad. Cooperative tracking uses its own budgets, peak 1.1 mm and RMS 0.5 mm, twice that print's error rounded up to 0.1 mm. Checks I and K keep peak 0.4 mm and RMS 0.3 mm. None of these is a hardware spec. The JSON report is a simulated geometric check.
 
 ## Run the container test
 
