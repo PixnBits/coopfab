@@ -62,10 +62,12 @@ On the `jazzy` branch, `rmw_response.cpp` still returns `RMW_RET_ERROR` for
    `load_controller` or `configure_controller` itself. The launch uses the
    upstream `controller_manager` spawner, which gives up after 3 dropped
    replies. `retry_spawner` runs `<prefix>/lib/controller_manager/spawner`
-   from `AMENT_PREFIX_PATH` until it exits 0 or the 180 s bring-up budget
-   ends. The name `spawner` is not on `PATH`. The spawner lists controllers before it
-   loads, configures, or switches, so a repeated run does not send a second
-   state change when the first one already took effect.
+   from `AMENT_PREFIX_PATH`. Only a missing service reply is tried again,
+   and only until the 180 s bring-up budget ends. Any other spawner failure
+   is returned at once. Before a retry, controller state is read. Active
+   controllers are not loaded, configured, or switched again. Inactive
+   controllers are activated and not configured again. The name `spawner`
+   is not on `PATH`.
 
 ## Scope
 
