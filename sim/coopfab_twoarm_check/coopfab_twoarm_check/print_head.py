@@ -2784,7 +2784,7 @@ class FakePrintHead(Node):
             delta = tuple(target[axis] - current[axis] for axis in range(3))
             if (
                 _dist(current, target) <= 0.0015
-                and dist_to_segment(current, start, end) <= 0.004
+                and dist_to_segment(current, start, end) <= 0.0006
                 and in_band(current)
             ):
                 samples.append(self._left_only(joints))
@@ -2798,7 +2798,9 @@ class FakePrintHead(Node):
             for name, inc in zip(names, step):
                 trial[name] = clip_joint(name, joints[name] + inc)
             actual, _origin, _quat = self._tip_of(trial, offset)
-            if not in_band(actual) or dist_to_segment(actual, start, end) > 0.004:
+            # 0.6 mm keeps the planned tip inside the frozen 1.7 mm segment
+            # gate after ordinary controller lag. It is not a new budget.
+            if not in_band(actual) or dist_to_segment(actual, start, end) > 0.0006:
                 break
             if _dist(actual, end) > _dist(achieved, end) - 0.0005:
                 break
@@ -3270,16 +3272,22 @@ class FakePrintHead(Node):
                 tip, _origin, _quat = self._tip_of(full, offset)
             except RuntimeError:
                 continue
-            chosen = segment_from(tip, prefer_length=LINE_LENGTH_M)
-            if chosen is None:
+            found_axis = None
+            for axis_name in AXES:
+                chosen = segment_from(tip, prefer_length=LINE_LENGTH_M, axis=axis_name)
+                if chosen is None:
+                    continue
+                end, _length, axis = chosen
+                samples, achieved = self._tool_walk(tip, end, seed, offset)
+                if _dist(tip, achieved) + 1e-6 < MIN_LINE_M or len(samples) < 2:
+                    continue
+                if not in_band(tip) or not in_band(achieved):
+                    continue
+                found_axis = axis
+                break
+            if found_axis is None:
                 continue
-            end, _length, axis = chosen
-            samples, achieved = self._tool_walk(tip, end, seed, offset)
-            if _dist(tip, achieved) + 1e-6 < MIN_LINE_M or len(samples) < 2:
-                continue
-            if not in_band(tip) or not in_band(achieved):
-                continue
-            found = {"seed": seed, "axis": axis}
+            found = {"seed": seed, "axis": found_axis}
             break
         if found is None:
             raise RuntimeError("print_head TCP has no in-band segment")
@@ -3287,27 +3295,31 @@ class FakePrintHead(Node):
         self._move_left(found["seed"])
         arrived = self._left_only(self._pos)
         start = self._measured_tool_tip("left", "print_head")
-        chosen = segment_from(start, prefer_length=LINE_LENGTH_M, axis=found["axis"])
-        if chosen is None:
-            chosen = segment_from(start, prefer_length=LINE_LENGTH_M)
-        if chosen is None:
-            raise RuntimeError(f"print_head tip arrived outside the band at {start}")
-        end, length, axis = chosen
-        samples, achieved = self._tool_walk(start, end, arrived, offset)
-        samples = self._accepted_prefix("left", [self._with_left(item) for item in samples])
-        samples = [self._left_only(item) for item in samples]
-        if len(samples) >= 2:
-            achieved = self._tip_of(self._with_left(samples[-1]), offset)[0]
-        achieved_length = _dist(start, achieved)
-        if (
-            achieved_length + 1e-6 < MIN_LINE_M
-            or len(samples) < 2
-            or not in_band(start)
-            or not in_band(achieved)
-        ):
-            raise RuntimeError(
-                f"print_head segment is short ({achieved_length:.4f} m, samples={len(samples)})"
-            )
+        ranked = [found["axis"]] + [name for name in AXES if name != found["axis"]]
+        picked = None
+        for axis_name in ranked:
+            chosen = segment_from(start, prefer_length=LINE_LENGTH_M, axis=axis_name)
+            if chosen is None:
+                continue
+            end, _length, axis = chosen
+            samples, achieved = self._tool_walk(start, end, arrived, offset)
+            samples = self._accepted_prefix("left", [self._with_left(item) for item in samples])
+            samples = [self._left_only(item) for item in samples]
+            if len(samples) >= 2:
+                achieved = self._tip_of(self._with_left(samples[-1]), offset)[0]
+            achieved_length = _dist(start, achieved)
+            if (
+                achieved_length + 1e-6 < MIN_LINE_M
+                or len(samples) < 2
+                or not in_band(start)
+                or not in_band(achieved)
+            ):
+                continue
+            picked = (samples, achieved, axis, achieved_length)
+            break
+        if picked is None:
+            raise RuntimeError(f"print_head tip has no chord-limited segment at {start}")
+        samples, achieved, axis, achieved_length = picked
         nozzle = self._lookup_tcp("left")
         if nozzle is None:
             nozzle = self._fk_nozzle("left", self._pos)
