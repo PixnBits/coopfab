@@ -224,6 +224,116 @@ def run_pipeline(perform, fault=None):
     }
 
 
+def pipeline_error_job(
+    completed,
+    failing_stage,
+    reason,
+    entry_mounted=None,
+    exit_mounted=None,
+    goals=0,
+):
+    """Job dict when a stage raises instead of returning a verdict.
+
+    ``completed`` are stages that already returned. ``failing_stage`` is
+    the one in progress. Later names are ``not_run`` and are not called.
+    """
+    records = []
+    for item in completed or []:
+        record = dict(item)
+        record.setdefault("pass", bool(item.get("ok")))
+        record.setdefault("status", "passed" if item.get("ok") else "failed")
+        records.append(record)
+    seen = {item.get("name") for item in records}
+    if failing_stage and failing_stage not in seen:
+        records.append(
+            make_stage(
+                failing_stage,
+                ok=False,
+                reason=reason,
+                entry_mounted=entry_mounted,
+                exit_mounted=exit_mounted,
+                verified=False,
+                metrics={"label": "sim-derived"},
+                goals=int(goals or 0),
+            )
+        )
+        seen.add(failing_stage)
+    not_run = [name for name in STAGE_NAMES if name not in seen]
+    return {
+        "pass": False,
+        "status": "error",
+        "failing_stage": failing_stage,
+        "reason": reason,
+        "fault": reason,
+        "stages": records,
+        "not_run": not_run,
+        "events": [],
+        "functional_test": None,
+    }
+
+
+def pipeline_error_summary(check, job, goals):
+    """One status token line. Values have no spaces, so field parsers keep them."""
+    prefix = "U done" if check == "U" else "V halted"
+    failing = job.get("failing_stage") or "none"
+    reason = str(job.get("reason") or "none")
+    reason_token = reason.split(":", 1)[0].strip().split()
+    reason_token = reason_token[0] if reason_token else "none"
+    not_run = ",".join(job.get("not_run") or []) or "none"
+    return (
+        f"{prefix} pass=false status=error failing_stage={failing} "
+        f"reason={reason_token} "
+        f"stages={len(job.get('stages') or [])} not_run={not_run} "
+        f"goals={int(goals)} refusal_goals=0 joint_span_rad=na pad_moved=false"
+    )
+
+
+def pipeline_error_record(
+    check,
+    completed,
+    failing_stage,
+    reason,
+    mounted,
+    fixtures,
+    dock,
+    goals,
+    entry_mounted=None,
+    exit_mounted=None,
+    stage_goals=0,
+    commit=None,
+    bag=None,
+):
+    """Report, failing manifest, and status line for a pipeline exception."""
+    job = pipeline_error_job(
+        completed,
+        failing_stage,
+        reason,
+        entry_mounted=entry_mounted,
+        exit_mounted=exit_mounted,
+        goals=stage_goals,
+    )
+    document = build_pipeline_report(
+        check,
+        job,
+        mounted,
+        fixtures,
+        goals,
+        None,
+        dock,
+    )
+    manifest = build_pipeline_manifest(
+        commit,
+        "fail",
+        bag,
+        check,
+        job,
+        fixtures,
+        dock,
+    )
+    summary = pipeline_error_summary(check, job, goals)
+    return job, document, manifest, summary
+
+
 def _round_m(value):
     if value is None:
         return None

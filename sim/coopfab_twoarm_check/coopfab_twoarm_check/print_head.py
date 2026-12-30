@@ -98,6 +98,7 @@ from coopfab_twoarm_check.pipeline import (
     build_pipeline_report,
     functional_verdict,
     make_stage,
+    pipeline_error_record,
     placement_ok,
     run_pipeline,
     solder_pad_ok,
@@ -151,6 +152,7 @@ from coopfab_twoarm_check.tools import (
     execute_task,
     format_tool_event,
     in_left_workspace,
+    iron_clearance_routes,
     object_id,
     rack_geometry,
     rank_bay_pairs,
@@ -3018,9 +3020,10 @@ class FakePrintHead(Node):
         self._loop_object_ids = [item for item in self._loop_object_ids if item != RACK_ID]
         self._place_tool("print_head")
         self._attach_tool("left", "gripper")
-        # The iron's collision body is the attached tool box. A separate
-        # shelf under the seat met left_jaw on the approach, and MoveIt
-        # then rejected the plan. The two-tool rack is not resized.
+        # The iron's collision body is the tool box. A shelf under the seat
+        # met left_jaw, and a direct climb from the gripper bay meets the
+        # jaw on the iron itself. The approach uses a clearance leg instead.
+        # The two-tool rack is not resized.
         if self._bays and "soldering_iron" in self._bays:
             self._place_tool("soldering_iron")
 
@@ -3246,6 +3249,183 @@ class FakePrintHead(Node):
             return
         self._plan_to_joints("left", goal)
 
+    def _joint_peak(self, left, right):
+        names = arm_joint_names("left")
+        return max(abs(float(left[name]) - float(right[name])) for name in names)
+
+    def _dedupe_joint_samples(self, samples):
+        names = arm_joint_names("left")
+        kept = []
+        for joints in samples:
+            item = {name: float(joints[name]) for name in names}
+            if kept and self._joint_peak(kept[-1], item) < 1e-5:
+                continue
+            kept.append(item)
+        return kept
+
+    def _checked_tip_walk(self, offset, targets, seed, step_m=0.005, done_m=0.003):
+        """Jacobian walk. Every sample is a valid whole-robot state.
+
+        Returns left-arm joint maps, or None when a step would collide,
+        enter the print band, or stop short of a target. Collision
+        checking stays on: a rejected sample is not executed.
+        """
+        joints = self._with_left(seed)
+        if not self._valid(joints):
+            return None
+        names = arm_joint_names("left")
+        samples = [self._left_only(joints)]
+        for target in targets:
+            target = tuple(float(value) for value in target)
+            reached = False
+            for _guard in range(120):
+                current, _origin, _quat = self._tip_of(joints, offset)
+                if _dist(current, target) <= done_m:
+                    reached = True
+                    break
+                delta = tuple(target[index] - current[index] for index in range(3))
+                norm = _dist(delta, (0.0, 0.0, 0.0))
+                if norm > step_m:
+                    delta = tuple(value * (step_m / norm) for value in delta)
+                step = self._tool_dq(joints, offset, delta)
+                if not step:
+                    return None
+                peak = max(abs(value) for value in step)
+                if peak > 0.2:
+                    step = tuple(value * (0.2 / peak) for value in step)
+                trial = dict(joints)
+                moved = False
+                for name, inc in zip(names, step):
+                    updated = clip_joint(name, joints[name] + inc)
+                    if abs(updated - joints[name]) > 1e-8:
+                        moved = True
+                    trial[name] = updated
+                if not moved:
+                    return None
+                actual, _origin, _quat = self._tip_of(trial, offset)
+                if _dist(actual, target) > _dist(current, target) - 0.0004:
+                    return None
+                if in_band(actual) or not self._valid(trial):
+                    return None
+                joints = trial
+                samples.append(self._left_only(joints))
+            if not reached:
+                return None
+        return samples
+
+    def _checked_joint_bridge(self, start, goal, step_rad=0.01, max_rad=0.75):
+        """Joint interpolation whose every sample passes state validity.
+
+        None when the gap is large or any sample collides. The gap limit
+        only skips a different IK branch. It is not a looser collision rule.
+        """
+        names = arm_joint_names("left")
+        peak = self._joint_peak(start, goal)
+        if peak <= 1e-5:
+            return []
+        if peak > max_rad:
+            return None
+        count = max(1, int(math.ceil(peak / step_rad)))
+        samples = []
+        for index in range(1, count + 1):
+            fraction = index / float(count)
+            joints = {
+                name: float(start[name]) + fraction * (float(goal[name]) - float(start[name]))
+                for name in names
+            }
+            if not self._valid(self._with_left(joints)):
+                return None
+            samples.append(joints)
+        return samples
+
+    def _execute_joint_samples(self, samples):
+        samples = self._dedupe_joint_samples(samples)
+        if len(samples) < 2:
+            return samples[-1]
+        names = arm_joint_names("left")
+        travel = 0.0
+        for left, right in zip(samples, samples[1:]):
+            travel += max(abs(float(left[name]) - float(right[name])) for name in names)
+        duration = max(travel / 0.25, 1.5)
+        trajectory = self._joints_trajectory("left", samples)
+        self._retime(trajectory, duration)
+        self._stamp_and_send(
+            "left",
+            trajectory,
+            deposit=False,
+            segment=None,
+            fault_watch=None,
+        )
+        goal = samples[-1]
+        self._wait_pred(
+            lambda: (
+                self._near(goal, ARRIVE_JOINT_TOL_RAD)
+                and self._peak_vel("left") <= VEL_STOP_RAD_S
+            ),
+            40.0,
+            lambda: (
+                "iron clearance did not settle "
+                f"(joint_err_rad={self._max_joint_err(goal):.4f} "
+                f"peak_vel_rad_s={self._peak_vel('left'):.4f})"
+            ),
+        )
+        return goal
+
+    def _iron_approach_path(self, spec):
+        """Collision-checked samples from the current pose to the iron approach.
+
+        The direct plan climbs through the iron and ValidateSolution rejects
+        it. This walks a clearance polyline with state validity on every
+        sample, then bridges to the stored approach joints when that bridge
+        is also valid.
+        """
+        offset = tool_offset("soldering_iron")
+        goal = spec["approach_joints"]
+        current = self._left_only(self._pos)
+        if self._joint_peak(current, goal) <= ARRIVE_JOINT_TOL_RAD:
+            return [current]
+        start_tip, _origin, _quat = self._tip_of(self._with_left(current), offset)
+        routes = iron_clearance_routes(start_tip, spec["approach_tip"], spec["seat_tip"])
+        if not routes:
+            raise RuntimeError("soldering_iron approach has no clearance route")
+        fallback = None
+        for index, route in enumerate(routes[:6]):
+            forward = self._checked_tip_walk(offset, route[1:], current)
+            if forward is not None:
+                bridge = self._checked_joint_bridge(forward[-1], goal)
+                if bridge is not None:
+                    path = self._dedupe_joint_samples(forward + bridge)
+                    self._publish(
+                        "tool clearance bay=soldering_iron "
+                        f"route={index} samples={len(path)} bridge=goal"
+                    )
+                    return path
+                if fallback is None:
+                    fallback = forward
+            backward = self._checked_tip_walk(offset, list(reversed(route[:-1])), goal)
+            if backward is None:
+                continue
+            bridge = self._checked_joint_bridge(current, backward[-1])
+            if bridge is None:
+                continue
+            path = self._dedupe_joint_samples(bridge + list(reversed(backward)))
+            self._publish(
+                "tool clearance bay=soldering_iron "
+                f"route={index} samples={len(path)} bridge=start"
+            )
+            return path
+        if fallback is None:
+            raise RuntimeError("soldering_iron approach clearance collided on every route")
+        path = self._dedupe_joint_samples(fallback)
+        self._publish(
+            f"tool clearance bay=soldering_iron route=fallback samples={len(path)} bridge=none"
+        )
+        return path
+
+    def _move_iron_approach(self, spec):
+        path = self._iron_approach_path(spec)
+        return self._execute_joint_samples(path)
+
     def _tool_move(self, step, bay):
         spec = self._bays[bay]
         if step in ("approach", "clear", "depart"):
@@ -3257,7 +3437,12 @@ class FakePrintHead(Node):
         else:
             raise RuntimeError(f"unknown tool move {step}")
         self._publish(f"tool move step={step} bay={bay}")
-        self._move_left(goal)
+        # The iron approach is the clearance leg above. _plan_to_joints stays
+        # the checker for every other dock move, with the same 3 retries.
+        if bay == "soldering_iron" and step == "approach":
+            goal = self._move_iron_approach(spec)
+        else:
+            self._move_left(goal)
         if step not in ("approach", "seat"):
             return
         # The park stop is 0.05 rad/s. Sample the tip only after the joints
@@ -4341,6 +4526,13 @@ class FakePrintHead(Node):
         report_dir = self._tool_dir(check.lower())
         self._pipeline_check = check
         self._component_aside = False
+        progress = {
+            "completed": [],
+            "current": None,
+            "entry": None,
+            "goals_before": 0,
+        }
+        started = None
         try:
             self._prepare_pipeline()
             self._loop_goals = 0
@@ -4358,9 +4550,14 @@ class FakePrintHead(Node):
             started = time.monotonic()
 
             def perform(name):
+                progress["current"] = name
+                progress["entry"] = self._changer.mounted.get("left")
+                progress["goals_before"] = self._loop_goals
                 stamp = time.monotonic()
                 record = self._pipeline_stage(name, fault)
                 record["wall_s"] = round(time.monotonic() - stamp, 3)
+                progress["completed"].append(record)
+                progress["current"] = None
                 return record
 
             result = run_pipeline(perform, fault=fault)
@@ -4412,29 +4609,53 @@ class FakePrintHead(Node):
             )
         except Exception as exc:
             traceback.print_exc()
+            reason = f"{type(exc).__name__}: {exc}".replace("\n", " ")
             report_path = self._tool_report_path
-            if report_path and not os.path.isfile(report_path):
-                self._write_json(
-                    report_path,
-                    {
-                        "pass": False,
-                        "status": "error",
-                        "check": check,
-                        "fault": None,
-                        "failing_stage": None,
-                        "reason": f"{type(exc).__name__}: {exc}",
-                        "camera_inspection": False,
-                        "check_kind": "simulated_geometric_check",
-                        "tolerance": {"label": "sim-derived"},
-                    },
+            summary = None
+            try:
+                exit_mounted = None
+                right = None
+                if self._changer is not None:
+                    exit_mounted = self._changer.mounted.get("left")
+                    right = self._changer.mounted.get("right")
+                stage_goals = 0
+                if progress["current"] is not None:
+                    stage_goals = int(self._loop_goals) - int(progress["goals_before"])
+                dock = self._dock_document() if self._bays else None
+                _job, document, manifest, summary = pipeline_error_record(
+                    check,
+                    progress["completed"],
+                    progress["current"],
+                    reason,
+                    {"left": exit_mounted, "right": right},
+                    self._fixtures,
+                    dock,
+                    self._loop_goals,
+                    entry_mounted=progress["entry"],
+                    exit_mounted=exit_mounted,
+                    stage_goals=stage_goals,
+                    commit=read_commit(REPO),
+                    bag=getattr(self, "_loop_bag_dir", None),
+                )
+                if started is not None:
+                    document["wall_s"] = round(time.monotonic() - started, 3)
+                if report_path and not os.path.isfile(report_path):
+                    self._write_json(report_path, document)
+                manifest_path = os.path.join(report_dir, "manifest.json")
+                if not os.path.isfile(manifest_path):
+                    self._write_json(manifest_path, manifest)
+            except Exception:
+                traceback.print_exc()
+                failing = progress["current"] or "none"
+                summary = (
+                    f"{'U done' if check == 'U' else 'V halted'} "
+                    f"pass=false status=error failing_stage={failing} "
+                    f"reason={type(exc).__name__} stages={len(progress['completed'])} "
+                    f"not_run=none goals={self._loop_goals} refusal_goals=0 "
+                    f"joint_span_rad=na pad_moved=false"
                 )
             self._stop_loop_bag()
-            prefix = "U done" if check == "U" else "V halted"
-            self._publish(
-                f"{prefix} pass=false status=error failing_stage=none "
-                f"reason={type(exc).__name__} stages=0 not_run=none goals={self._loop_goals} "
-                f"refusal_goals=0 joint_span_rad=na pad_moved=false report={report_path}"
-            )
+            self._publish(f"{summary} report={report_path}")
             self._publish(f"pipeline error {type(exc).__name__}: {exc}")
         finally:
             self._count_loop_goals = False

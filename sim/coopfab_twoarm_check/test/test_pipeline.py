@@ -13,9 +13,11 @@ from coopfab_twoarm_check.pipeline import (
     TEMP_FAULT_C,
     TEMP_NOMINAL_C,
     TEMP_WINDOW_C,
+    build_pipeline_manifest,
     build_pipeline_report,
     functional_verdict,
     make_stage,
+    pipeline_error_record,
     placement_ok,
     run_pipeline,
     select_pose,
@@ -159,6 +161,93 @@ class PipelineGateTest(unittest.TestCase):
         chosen = select_pose([near, far], [(0.20, -0.12, 0.18)], 0.08, prefer_high_y=True)
         self.assertEqual(chosen["tip"], far["tip"])
         self.assertIsNone(select_pose([near], [(0.20, -0.12, 0.18)], 0.08))
+
+    def test_exception_records_the_failing_stage_and_manifest(self):
+        completed = [_pass("print"), _pass("post_process"), _pass("assemble")]
+        reason = "RuntimeError: plan to park/start left failed (error_code=99999)"
+        job, document, manifest, summary = pipeline_error_record(
+            "U",
+            completed,
+            "solder",
+            reason,
+            {"left": "none", "right": "none"},
+            {"label": "placeholder"},
+            {"label": "placeholder"},
+            7,
+            entry_mounted="gripper",
+            exit_mounted="none",
+            stage_goals=2,
+            commit="a" * 40,
+            bag="/tmp/coopfab-bag",
+        )
+        self.assertIs(job["pass"], False)
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["failing_stage"], "solder")
+        self.assertEqual(job["reason"], reason)
+        self.assertEqual(
+            [item["name"] for item in job["stages"]],
+            ["print", "post_process", "assemble", "solder"],
+        )
+        self.assertTrue(all(item["pass"] for item in job["stages"][:3]))
+        solder = job["stages"][3]
+        self.assertIs(solder["pass"], False)
+        self.assertEqual(solder["status"], "failed")
+        self.assertEqual(solder["reason"], reason)
+        self.assertEqual(solder["entry_mounted"], "gripper")
+        self.assertEqual(solder["goals_sent"], 2)
+        self.assertEqual(job["not_run"], ["functional_test"])
+        self.assertEqual(document["status"], "error")
+        self.assertEqual(document["failing_stage"], "solder")
+        self.assertEqual(document["not_run"], ["functional_test"])
+        self.assertEqual(len(document["stages"]), 4)
+        self.assertEqual(document["tolerance"]["print_peak_m"], 0.0017)
+        self.assertEqual(manifest["result"], "fail")
+        self.assertEqual(manifest["bag"], "/tmp/coopfab-bag")
+        pipeline = manifest["pipeline"]
+        self.assertEqual(pipeline["failing_stage"], "solder")
+        self.assertEqual(pipeline["status"], "error")
+        self.assertEqual(pipeline["not_run"], ["functional_test"])
+        self.assertEqual(
+            [item["name"] for item in pipeline["stages"]],
+            ["print", "post_process", "assemble", "solder"],
+        )
+        self.assertIs(pipeline["stages"][3]["pass"], False)
+        self.assertIn("failing_stage=solder", summary)
+        self.assertIn("status=error", summary)
+        self.assertIn("stages=4", summary)
+        self.assertIn("not_run=functional_test", summary)
+        self.assertNotIn("stages=0", summary)
+        self.assertNotIn("failing_stage=none", summary)
+        self.assertEqual(PIPELINE_PRINT_PEAK_BUDGET_M, 0.0017)
+
+    def test_exception_before_a_stage_lists_the_rest_not_run(self):
+        job, _document, manifest, summary = pipeline_error_record(
+            "V",
+            [],
+            None,
+            "RuntimeError: setup failed",
+            {"left": "none", "right": "none"},
+            None,
+            None,
+            0,
+            commit="b" * 40,
+            bag=None,
+        )
+        self.assertIs(job["pass"], False)
+        self.assertEqual(job["status"], "error")
+        self.assertIsNone(job["failing_stage"])
+        self.assertEqual(job["stages"], [])
+        self.assertEqual(job["not_run"], list(STAGE_NAMES))
+        self.assertEqual(manifest["result"], "fail")
+        self.assertIsNone(manifest["pipeline"]["failing_stage"])
+        self.assertEqual(manifest["pipeline"]["not_run"], list(STAGE_NAMES))
+        self.assertEqual(manifest["pipeline"]["stages"], [])
+        self.assertIn("failing_stage=none", summary)
+        self.assertIn("stages=0", summary)
+        self.assertIn(
+            "not_run=print,post_process,assemble,solder,functional_test",
+            summary,
+        )
 
 
 if __name__ == "__main__":
