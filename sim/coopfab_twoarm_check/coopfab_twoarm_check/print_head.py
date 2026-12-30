@@ -3,8 +3,9 @@
 
 No filament, melt, or extrusion physics. While a nozzle is on its
 toolpath the node appends the measured TCP to a LINE_STRIP marker on
-/coopfab/deposited_path. One arm is in the band at a time; the other
-stays outside it.
+/coopfab/deposited_path. Normal prints keep one arm in the band. Paired
+overhang mode is the exception: the right nozzle holds under a
+cantilever while the left nozzle traces above it.
 
 The line is a damped Jacobian walk on /compute_fk, 2 mm at a time.
 MoveIt's ComputeCartesianPath stops after one 5 mm step on this 5-DOF
@@ -62,6 +63,18 @@ from coopfab_twoarm_check.coop import (
     plate_size_mm,
     reassign_unfinished,
     seam_manifest,
+)
+from coopfab_twoarm_check.overhang import (
+    CANDIDATES,
+    STAMP_BOX_MM,
+    SUPPORT_HOLD_TOLERANCE_M,
+    PairedSupport,
+    bed_for,
+    build_overhang_report,
+    build_refusal_report,
+    nominal_part,
+    part_manifest,
+    support_loss_reason,
 )
 from coopfab_twoarm_check.loop import (
     build_manifest,
@@ -194,6 +207,18 @@ class FakePrintHead(Node):
         self._last_fault_stop = None
         self._coop_bed = None
         self._coop_seeds = {}
+        self._paired = None
+        self._paired_cursor = 0
+        self._support_errors = []
+        self._support_loss = None
+        self._support_settle_error = None
+        self._support_settle_point = None
+        self._fk_cache = {}
+        self._capture = None
+        self._overhang_points = []
+        self._base_points = []
+        self._base_printed = False
+        self._overhang_part = None
         self._ctrl_states = {}
         self._ctrl_future = None
         self._ctrl_next_send = 0.0
@@ -387,12 +412,24 @@ class FakePrintHead(Node):
             orientations[name] = (quat.x, quat.y, quat.z, quat.w)
         return points, orientations
 
-    def _valid(self, joints):
+    def _validity(self, joints):
         request = GetStateValidity.Request()
         request.robot_state = self._state_msg(joints)
         request.group_name = ""
-        response = self._call(self._validity_client, request, 30.0)
-        return bool(response.valid)
+        return self._call(self._validity_client, request, 30.0)
+
+    def _valid(self, joints):
+        return bool(self._validity(joints).valid)
+
+    def _invalid_names(self, joints):
+        """None when the state is valid. Otherwise a short contact list."""
+        response = self._validity(joints)
+        if response.valid:
+            return None
+        names = []
+        for contact in list(response.contacts)[:3]:
+            names.append(f"{contact.contact_body_1}:{contact.contact_body_2}")
+        return ",".join(names) if names else "no_contact"
 
     def _lookup_tcp(self, side):
         """Nozzle origin in the world frame. None when TF is not ready yet."""
@@ -428,6 +465,10 @@ class FakePrintHead(Node):
         self._deposit_points.append(item)
         if self._split_deposits and side in ("left", "right"):
             self._arm_deposits[side].append((item.x, item.y, item.z))
+        if self._capture == "overhang":
+            self._overhang_points.append((item.x, item.y, item.z))
+        elif self._capture == "base":
+            self._base_points.append((item.x, item.y, item.z))
         self._marker.header.stamp = self.get_clock().now().to_msg()
         self._marker.points = list(self._deposit_points)
         self._deposit_pub.publish(self._marker)
@@ -731,7 +772,22 @@ class FakePrintHead(Node):
             point.accelerations = []
         return retimed
 
-    def _stamp_and_send(self, side, trajectory, deposit, segment, fault_watch, fault_prefix="H"):
+    def _stamp_and_send(
+        self,
+        side,
+        trajectory,
+        deposit,
+        segment,
+        fault_watch,
+        fault_prefix="H",
+        support_hold=None,
+    ):
+        # loss_here is local so a later park plan, which does not pass
+        # support_hold, does not reuse a support-loss from this send.
+        loss_here = False
+        if support_hold is not None:
+            self._support_loss = None
+            self._support_errors = []
         if self._count_loop_goals:
             self._loop_goals += 1
         client = self._actions[side]
@@ -802,6 +858,35 @@ class FakePrintHead(Node):
                         f"t_fault_sim_s={t_fault:.6f}"
                     )
                     handle.cancel_goal_async()
+                    if support_hold is not None and self._support_loss is None:
+                        self._support_loss = "controller_inactive"
+                        loss_here = True
+            if (
+                support_hold is not None
+                and segment is not None
+                and elapsed >= 0.0
+                and fault_time is None
+            ):
+                held = self._measured_tcp("right")
+                error = None if held is None else _dist(held, support_hold["target"])
+                if error is not None:
+                    self._support_errors.append(error)
+                reason = support_loss_reason(
+                    self._ctrl_states.get("right_joint_trajectory_controller"),
+                    error,
+                    support_hold["trip_m"],
+                )
+                if reason is not None:
+                    self._support_loss = reason
+                    loss_here = True
+                    fault_time = self.get_clock().now()
+                    t_fault = fault_time.nanoseconds / 1e9
+                    watched = self._ctrl_states.get("right_joint_trajectory_controller") or "unknown"
+                    self._publish(
+                        f"{fault_prefix} fault seen watch=right_joint_trajectory_controller "
+                        f"state={watched} reason={reason} t_fault_sim_s={t_fault:.6f}"
+                    )
+                    handle.cancel_goal_async()
             if fault_time is not None:
                 if self._peak_vel(side) <= VEL_STOP_RAD_S:
                     if quiet_since is None:
@@ -821,9 +906,13 @@ class FakePrintHead(Node):
                     )
             if result_future.done() and fault_time is None:
                 break
-        if fault_watch is not None:
+        if fault_watch is not None or loss_here:
             if stop_dt is None or fault_time is None or quiet_since is None:
-                raise RuntimeError(f"{fault_prefix} motion finished before the arm fault was injected")
+                if fault_watch is not None:
+                    raise RuntimeError(
+                        f"{fault_prefix} motion finished before the arm fault was injected"
+                    )
+                raise RuntimeError(f"{fault_prefix} support loss did not stop {side}")
             # Same definition the launch test logs as dt_sim_s: sim clock at
             # the first inactive controller sample, to sim clock at the first
             # sample with peak |velocity| <= VEL_STOP_RAD_S.
@@ -1009,6 +1098,7 @@ class FakePrintHead(Node):
         result,
         seam=None,
         executed_path=None,
+        overhang=None,
     ):
         report_path = os.path.join(report_dir, "report.json")
         self._write_json(report_path, document)
@@ -1022,6 +1112,7 @@ class FakePrintHead(Node):
             getattr(self, "_loop_bag_dir", None),
             seam=seam,
             executed_path=executed_path,
+            overhang=overhang,
         )
         self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
         return report_path
@@ -1326,7 +1417,15 @@ class FakePrintHead(Node):
         self._speed_pub.publish(speed)
         self._rate_pub.publish(rate)
 
-    def _execute_leg(self, target, deposit, side="left", fault_watch=None, fault_prefix="H"):
+    def _execute_leg(
+        self,
+        target,
+        deposit,
+        side="left",
+        fault_watch=None,
+        fault_prefix="H",
+        support_hold=None,
+    ):
         cursor = self._fk_nozzle(side, self._pos)
         if _dist(cursor, target) <= 0.0003:
             if fault_watch is not None:
@@ -1357,8 +1456,9 @@ class FakePrintHead(Node):
             segment=(cursor, achieved),
             fault_watch=fault_watch,
             fault_prefix=fault_prefix,
+            support_hold=support_hold,
         )
-        if fault_watch is not None:
+        if fault_watch is not None or (support_hold is not None and self._support_loss is not None):
             return "fault"
         return "ok"
 
@@ -1896,6 +1996,601 @@ class FakePrintHead(Node):
             self._track_clearance = False
             self._stop_loop_bag()
 
+    def _flush_paired(self):
+        while self._paired is not None and self._paired_cursor < len(self._paired.events):
+            event = self._paired.events[self._paired_cursor]
+            self._paired_cursor += 1
+            kind = event.get("event")
+            if kind == "support_ready":
+                error = event.get("error_m")
+                error_text = "na" if error is None else f"{float(error):.6f}"
+                settled = "true" if event.get("settled") else "false"
+                self._publish(
+                    "paired support_ready "
+                    f"settled={settled} error_m={error_text} "
+                    f"tolerance_m={float(event['tolerance_m']):.6f}"
+                )
+            elif kind == "grant":
+                self._publish(f"paired grant reason={event.get('reason') or 'none'}")
+            elif kind == "release":
+                self._publish(f"paired release reason={event.get('reason') or 'none'}")
+            elif kind == "refuse":
+                self._publish(f"paired refuse reason={event.get('reason') or 'none'}")
+
+    def _close_paired(self, reason):
+        if self._paired is not None and self._paired.active:
+            self._paired.release(reason)
+        self._flush_paired()
+
+    def _support_was_settled(self):
+        events = self._paired.events if self._paired is not None else []
+        return any(event.get("event") == "support_ready" and event.get("settled") for event in events)
+
+    def _begin_attempt(self):
+        """Fresh lock and paired gate. The FK grid stays cached across candidates."""
+        self._lock = ZoneLock()
+        self._paired = PairedSupport()
+        self._lock_cursor = 0
+        self._paired_cursor = 0
+        self._observe_lock = False
+        self._track_clearance = False
+        self._min_clearance = float("inf")
+        self._clearance_samples = 0
+        self._support_errors = []
+        self._support_loss = None
+        self._support_settle_error = None
+        self._support_settle_point = None
+        self._capture = None
+        self._overhang_points = []
+        self._base_points = []
+        self._base_printed = False
+        self._overhang_part = None
+        self._last_fault_stop = None
+        self._split_deposits = False
+
+    def _reset_overhang_run(self, mode):
+        self._loop_goals = 0
+        # Count Q as well, so a trajectory sent during the refusal increments
+        # goals. The joint span is still the proof that nothing moved.
+        self._count_loop_goals = mode in ("o", "p", "q")
+        self._loop_bag = None
+        self._begin_attempt()
+
+    def _slice_stamp(self, report_dir):
+        """Small box for the slicer stamp. The executed path is the generator."""
+        stl = os.path.join(report_dir, "overhang.stl")
+        write_box_stl(stl, STAMP_BOX_MM, "coopfab_overhang_stamp")
+        version, settings_sha, _gcode, _command = slice_stl(
+            stl,
+            self._share("config", "slic3r.ini"),
+            self._share("config", "empty.gcode"),
+            self._share("config", "empty.gcode"),
+            os.path.join(report_dir, "part.gcode"),
+        )
+        return stl, version, settings_sha
+
+    def _use_bed(self, part, mode):
+        size, center = bed_for(part)
+        bed_id = f"placeholder_build_surface_{mode}"
+        self._coop_bed = (bed_id, size, center)
+        self._add_box(bed_id, size, center)
+
+    def _drop_bed(self):
+        bed = self._coop_bed
+        self._coop_bed = None
+        if bed is None:
+            return
+        self._remove_one_object(bed[0])
+
+    def _fk_grid(self, side):
+        cached = self._fk_cache.get(side)
+        if cached is not None:
+            return cached
+        rows = []
+        for values in sample_joint_values(side):
+            seed = self._seed_state(side, values)
+            try:
+                point = self._fk_nozzle(side, seed)
+            except RuntimeError as exc:
+                self._publish(f"overhang seed skipped side={side} error={exc}")
+                continue
+            rows.append((seed, point))
+            if len(rows) % 40 == 0:
+                self._publish(f"overhang fk_grid side={side} cached={len(rows)}")
+        self._fk_cache[side] = rows
+        self._publish(f"overhang fk_grid side={side} cached={len(rows)}")
+        return rows
+
+    def _closest_seeds(self, side, target, limit=4):
+        """In-band grid poses within 0.05 m of ``target``, closest first."""
+        ranked = []
+        best = None
+        for seed, point in self._fk_grid(side):
+            if not in_band(point):
+                continue
+            dist = _dist(point, target)
+            if best is None or dist < best:
+                best = dist
+            if dist <= 0.05:
+                ranked.append((dist, seed, point))
+        ranked.sort(key=lambda item: item[0])
+        if not ranked:
+            best_text = "na" if best is None else f"{best:.4f}"
+            self._publish(
+                f"overhang seeds side={side} none_within_0.05 best_m={best_text} "
+                f"target_x={target[0]:.4f} target_y={target[1]:.4f} target_z={target[2]:.4f}"
+            )
+        return ranked[:limit]
+
+    def _arm_joints(self, joints, side):
+        return {name: float(joints[name]) for name in arm_joint_names(side)}
+
+    def _state_for(self, joints, peer_joints):
+        state = dict(joints)
+        if peer_joints:
+            state.update(peer_joints)
+        return state
+
+    def _reach(self, side, start, target, seed, peer_joints):
+        """Jacobian walk. ``(None, reason)`` when the pose is short or in collision."""
+        state = self._state_for(seed, peer_joints)
+        blocked = self._invalid_names(state)
+        if blocked is not None:
+            return None, f"seed:{blocked}"
+        if _dist(start, target) <= 0.0015:
+            return ([dict(seed), dict(seed)], start), "ok"
+        samples, achieved = self._jacobian_line(
+            side,
+            start,
+            target,
+            seed,
+            hold_m=0.0002,
+            progress_m=0.00005,
+        )
+        short = _dist(achieved, target)
+        if len(samples) < 2 or short > 0.0015:
+            return None, f"short:{short:.4f}"
+        for joints in samples:
+            blocked = self._invalid_names(self._state_for(joints, peer_joints))
+            if blocked is not None:
+                return None, f"path:{blocked}"
+        return (samples, achieved), "ok"
+
+    def _seed_reaches(self, side, target, peer_joints, segment_end=None):
+        ranked = self._closest_seeds(side, target)
+        if ranked:
+            self._publish(
+                f"overhang seeds side={side} within_0.05={len(ranked)} "
+                f"best_m={ranked[0][0]:.4f}"
+            )
+        failures = []
+        for dist, seed, point in ranked:
+            reached, why = self._reach(side, point, target, seed, peer_joints)
+            if reached is None:
+                failures.append(f"{dist:.4f}:{why}")
+                continue
+            samples, achieved = reached
+            if segment_end is not None and _dist(achieved, segment_end) > 0.0015:
+                continued, why = self._reach(side, achieved, segment_end, samples[-1], peer_joints)
+                if continued is None:
+                    failures.append(f"{dist:.4f}:segment:{why}")
+                    continue
+                samples, _achieved = continued
+            self._publish(f"overhang seed side={side} dist_m={dist:.4f}")
+            return {"approach": self._arm_joints(seed, side), "arrived": samples[-1]}
+        self._publish(
+            f"overhang reach failed side={side} "
+            f"tries={';'.join(failures) if failures else 'no_seed'}"
+        )
+        return None
+
+    def _wait_settled(self, side, target, tolerance):
+        """Hold ``target`` for 0.4 s of sim time. Wall cap 10 s."""
+        quiet_since = None
+        last_error = None
+        point = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            self._spin_once()
+            point = self._measured_tcp(side)
+            if point is None:
+                quiet_since = None
+                continue
+            last_error = _dist(point, target)
+            held = last_error <= tolerance and self._peak_vel(side) <= VEL_STOP_RAD_S
+            if not held:
+                quiet_since = None
+                continue
+            if quiet_since is None:
+                quiet_since = self.get_clock().now()
+                continue
+            quiet = (self.get_clock().now() - quiet_since).nanoseconds / 1e9
+            if quiet >= 0.4:
+                return last_error, point
+        raise RuntimeError(
+            f"{side} did not settle within {tolerance:.4f} m of {target} "
+            f"(last_error_m={last_error})"
+        )
+
+    def _print_segment(
+        self,
+        side,
+        start,
+        end,
+        deposit,
+        capture=None,
+        fault_watch=None,
+        fault_prefix="H",
+        support_hold=None,
+    ):
+        cursor = self._fk_nozzle(side, self._pos)
+        if _dist(cursor, start) > 0.0015:
+            self._capture = None
+            self._publish_loop_rates(False)
+            status = self._execute_leg(start, False, side=side, support_hold=support_hold)
+            if status == "fault":
+                return "fault"
+        self._capture = capture
+        self._publish_loop_rates(bool(deposit))
+        try:
+            return self._execute_leg(
+                end,
+                deposit,
+                side=side,
+                fault_watch=fault_watch,
+                fault_prefix=fault_prefix,
+                support_hold=support_hold,
+            )
+        finally:
+            self._capture = None
+            self._publish_loop_rates(False)
+
+    def _print_base(self, part, seed):
+        self._coop_acquire("left")
+        self._approach_seed("left", seed["approach"])
+        status = self._print_segment(
+            "left",
+            part["base_start_m"],
+            part["base_end_m"],
+            True,
+            capture="base",
+        )
+        if status == "fault":
+            raise RuntimeError("base print stopped on a fault")
+        if len(self._base_points) < 2:
+            raise RuntimeError("base deposited fewer than 2 points")
+        self._base_printed = True
+        start = part["base_start_m"]
+        self._publish(
+            "overhang base_printed "
+            f"x0={start[0]:.4f} y0={start[1]:.4f} z0={start[2]:.4f}"
+        )
+        self._coop_release_if_held("left")
+
+    def _move_support(self, part, seed):
+        self._coop_acquire("right")
+        self._approach_seed("right", seed["approach"])
+        status = self._execute_leg(part["support_m"], False, side="right")
+        if status == "fault":
+            raise RuntimeError("support move stopped on a fault")
+        error, point = self._wait_settled("right", part["support_m"], SUPPORT_HOLD_TOLERANCE_M)
+        self._support_settle_error = error
+        self._support_settle_point = point
+        if not self._paired.check_ready(error, SUPPORT_HOLD_TOLERANCE_M):
+            self._flush_paired()
+            raise RuntimeError(f"support pose is not settled (error_m={error:.6f})")
+        if not self._paired.grant():
+            self._flush_paired()
+            raise RuntimeError("paired grant refused")
+        self._lock.paired = True
+        self._flush_paired()
+        self._publish(
+            "overhang support_pose "
+            f"x={point[0]:.4f} y={point[1]:.4f} z={point[2]:.4f} "
+            f"separation_m={part['vertical_separation_m']:.4f}"
+        )
+
+    def _trace_paired_overhang(self, part, seed, mode):
+        if not self._paired.admit_overhang():
+            self._flush_paired()
+            raise RuntimeError("overhang refused without support")
+        self._flush_paired()
+        self._approach_seed("left", seed["approach"])
+        hold = {"target": part["support_m"], "trip_m": SUPPORT_HOLD_TOLERANCE_M}
+        watch = "right" if mode == "p" else None
+        prefix = "P" if mode == "p" else "O"
+        return self._print_segment(
+            "left",
+            part["overhang_start_m"],
+            part["overhang_end_m"],
+            True,
+            capture="overhang",
+            fault_watch=watch,
+            fault_prefix=prefix,
+            support_hold=hold,
+        )
+
+    def _paired_depart(self, side):
+        """Leave the band while the other arm may still be holding the support pose."""
+        ready = ready_joints(side)
+        point = self._nozzle(side)
+        if self._near(ready, 0.08) and not in_band(point):
+            return
+        self._plan_away_from_bed(side, ready)
+        point = self._nozzle(side)
+        if in_band(point):
+            raise RuntimeError(f"{side} nozzle is still in the band at {point}")
+
+    def _separate_after_success(self):
+        """Depart the printing arm before paired mode clears, then park the support arm."""
+        if self._lock is None or not self._lock.paired:
+            raise RuntimeError("paired mode cleared before the left arm left the band")
+        self._paired_depart("left")
+        left = self._nozzle("left")
+        if in_band(left):
+            raise RuntimeError(f"left nozzle still in the band at {left}")
+        self._lock.paired = False
+        self._close_paired("completed")
+        self._coop_park("right")
+
+    def _finish_overhang(self, mode):
+        if mode == "o" and self._support_loss is None:
+            self._separate_after_success()
+        elif self._paired is not None and self._paired.active:
+            reason = "support_lost" if self._support_loss else "completed"
+            self._close_paired(reason)
+        return self._overhang_document(mode)
+
+    def _overhang_document(self, mode):
+        part = self._overhang_part or nominal_part()
+        return build_overhang_report(
+            mode,
+            part,
+            self._base_printed,
+            self._base_points,
+            self._overhang_points,
+            self._support_was_settled(),
+            self._support_settle_error,
+            self._support_settle_point,
+            list(self._support_errors),
+            self._lock if self._lock is not None else ZoneLock(),
+            self._paired if self._paired is not None else PairedSupport(),
+            self._min_clearance,
+            self._clearance_samples,
+            self._support_loss,
+            self._last_fault_stop,
+        )
+
+    def _attempt_is_committed(self):
+        """True once the overhang started or the support arm was lost.
+
+        A base that did not reach a granted support pose can try the next
+        candidate. A started overhang must not.
+        """
+        if self._support_loss is not None or self._overhang_points:
+            return True
+        return self._paired is not None and self._paired.active
+
+    def _recover_attempt(self):
+        self._observe_lock = False
+        self._track_clearance = False
+        if self._lock is not None:
+            self._lock.paired = True
+        for side in ("left", "right"):
+            try:
+                self._activate_arm(side)
+            except Exception as exc:
+                self._publish(f"overhang recover activate {side} failed {type(exc).__name__}: {exc}")
+        for side in ("left", "right"):
+            try:
+                self._paired_depart(side)
+            except Exception as exc:
+                self._publish(f"overhang recover depart {side} failed {type(exc).__name__}: {exc}")
+        self._drop_bed()
+        self._begin_attempt()
+        try:
+            self._coop_clear_band()
+        except Exception as exc:
+            self._publish(f"overhang recover clear failed {type(exc).__name__}: {exc}")
+
+    def _execute_overhang_attempt(self, part, mode):
+        self._overhang_part = part
+        self._drop_bed()
+        self._use_bed(part, mode)
+        right = self._seed_reaches("right", part["support_m"], None)
+        if right is None:
+            raise RuntimeError("support pose is not reachable")
+        peer = self._arm_joints(right["arrived"], "right")
+        left = self._seed_reaches(
+            "left",
+            part["overhang_start_m"],
+            peer,
+            segment_end=part["overhang_end_m"],
+        )
+        if left is None:
+            raise RuntimeError("overhang is not reachable above the support pose")
+        base = self._seed_reaches(
+            "left",
+            part["base_start_m"],
+            None,
+            segment_end=part["base_end_m"],
+        )
+        if base is None:
+            raise RuntimeError("base is not reachable")
+        self._track_clearance = True
+        self._observe_lock = True
+        self._print_base(part, base)
+        self._move_support(part, right)
+        self._trace_paired_overhang(part, left, mode)
+        return self._finish_overhang(mode)
+
+    def _publish_overhang_done(self, label, document, report_path):
+        tracking = document.get("overhang_tracking") or {}
+        hold = document.get("support_hold") or {}
+        clearance = document.get("clearance") or {}
+        paired = document.get("paired_mode") or {}
+
+        def fmt(value):
+            if value is None:
+                return "na"
+            return f"{float(value):.6f}"
+
+        self._publish(
+            f"{label} done pass={'true' if document.get('pass') else 'false'} "
+            f"status={document.get('status') or 'none'} "
+            f"fault={document.get('fault') or 'none'} "
+            f"goals={self._loop_goals} "
+            f"peak_m={fmt(tracking.get('peak_m'))} "
+            f"rms_m={fmt(tracking.get('rms_m'))} "
+            f"hold_peak_m={fmt(hold.get('peak_m'))} "
+            f"hold_rms_m={fmt(hold.get('rms_m'))} "
+            f"clearance_m={fmt(clearance.get('minimum_m'))} "
+            f"unapproved={document.get('unapproved_simultaneous_band_entries')} "
+            f"grants={paired.get('grants', 0)} "
+            f"ready={paired.get('support_ready_checks', 0)} "
+            f"releases={paired.get('releases', 0)} "
+            f"reason={document.get('reason') or 'none'} "
+            f"report={report_path}"
+        )
+
+    def _run_overhang(self, mode):
+        """Checks O and P. The overhang path is ours; slic3r only stamps the manifest."""
+        label = mode.upper()
+        report_dir = self._loop_dir(mode)
+        os.makedirs(report_dir, exist_ok=True)
+        self._reset_overhang_run(mode)
+        document = None
+        try:
+            self._start_loop_bag(report_dir)
+            stl, version, settings_sha = self._slice_stamp(report_dir)
+            commit = read_commit(REPO)
+            self._activate_arm("left")
+            self._activate_arm("right")
+            self._remove_loop_objects()
+            self._clear_deposit()
+            self._coop_clear_band()
+            for index, part in enumerate(CANDIDATES):
+                try:
+                    document = self._execute_overhang_attempt(part, mode)
+                    self._publish(f"overhang candidate index={index} status={document['status']}")
+                    break
+                except Exception as exc:
+                    self._publish(
+                        f"overhang candidate failed index={index} "
+                        f"error={type(exc).__name__}: {exc}"
+                    )
+                    traceback.print_exc()
+                    if self._attempt_is_committed():
+                        if self._paired is not None and self._paired.active:
+                            self._close_paired("support_lost" if self._support_loss else "completed")
+                        document = self._overhang_document(mode)
+                        break
+                    self._recover_attempt()
+            if document is None:
+                raise RuntimeError("no overhang candidate could be printed")
+            result = "pass" if document["pass"] else "fail"
+            report_path = self._write_loop_files(
+                report_dir,
+                document,
+                stl,
+                version,
+                settings_sha,
+                commit,
+                result,
+                executed_path="overhang_generator",
+                overhang=document["part"],
+            )
+            self._stop_loop_bag()
+            self._publish_overhang_done(label, document, report_path)
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = os.path.join(report_dir, "report.json")
+            if not os.path.isfile(report_path):
+                self._write_json(report_path, build_unreachable_report("error"))
+            self._stop_loop_bag()
+            self._publish(
+                f"{label} done pass=false status=error fault=none goals={self._loop_goals} "
+                f"peak_m=na rms_m=na hold_peak_m=na hold_rms_m=na clearance_m=na "
+                f"unapproved=na grants=0 ready=0 releases=0 reason=error report={report_path}"
+            )
+            self._publish(f"overhang error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._capture = None
+            self._track_clearance = False
+            self._observe_lock = False
+            self._coop_bed = None
+            self._stop_loop_bag()
+
+    def _run_overhang_refuse(self):
+        """Check Q. Refuse an overhang while the support arm is not at the pose."""
+        report_dir = self._loop_dir("q")
+        os.makedirs(report_dir, exist_ok=True)
+        self._reset_overhang_run("q")
+        part = nominal_part()
+        support = part["support_m"]
+        try:
+            self._start_loop_bag(report_dir)
+            start = self._arm_joint_positions()
+            point = self._measured_tcp("right")
+            if point is None:
+                raise RuntimeError("right nozzle TCP is unknown")
+            distance = _dist(point, support)
+            in_position = distance <= SUPPORT_HOLD_TOLERANCE_M
+            admitted = self._paired.admit_overhang()
+            self._flush_paired()
+            if admitted:
+                raise RuntimeError("overhang was admitted without support")
+            self._spin(0.4)
+            span = joint_span_rad(start, self._arm_joint_positions())
+            document = build_refusal_report(
+                self._paired,
+                span,
+                support,
+                distance,
+                in_position,
+                goals_sent=self._loop_goals,
+            )
+            report_path = os.path.join(report_dir, "report.json")
+            self._write_json(report_path, document)
+            manifest = {
+                "commit": read_commit(REPO),
+                "result": "pass" if document["pass"] else "fail",
+                "report": "report.json",
+                "bag": self._loop_bag_dir,
+                "executed_path": "none",
+                "overhang": part_manifest(part),
+            }
+            self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
+            self._stop_loop_bag()
+            span_text = "na" if span is None else f"{span:.6f}"
+            self._publish(
+                "Q refused "
+                f"arm=left reason=overhang_without_support "
+                f"support_in_position={'true' if in_position else 'false'} "
+                f"dist_m={distance:.6f} tolerance_m={SUPPORT_HOLD_TOLERANCE_M:.6f} "
+                f"x={support[0]:.4f} y={support[1]:.4f} z={support[2]:.4f} "
+                f"joint_span_rad={span_text} goals={self._loop_goals} report={report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = os.path.join(report_dir, "report.json")
+            if not os.path.isfile(report_path):
+                self._write_json(report_path, build_unreachable_report("error"))
+            self._stop_loop_bag()
+            self._publish(
+                "Q refused arm=left reason=error "
+                f"support_in_position=na dist_m=na tolerance_m={SUPPORT_HOLD_TOLERANCE_M:.6f} "
+                f"x={support[0]:.4f} y={support[1]:.4f} z={support[2]:.4f} "
+                f"joint_span_rad=na goals={self._loop_goals} report={report_path}"
+            )
+            self._publish(f"overhang error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._observe_lock = False
+            self._track_clearance = False
+            self._stop_loop_bag()
+
     def run(self):
         self._wait_ready()
         self._publish("ready")
@@ -1930,6 +2625,12 @@ class FakePrintHead(Node):
                 self._run_coop("l")
             elif command == "start_m":
                 self._run_coop("m")
+            elif command == "start_q":
+                self._run_overhang_refuse()
+            elif command == "start_o":
+                self._run_overhang("o")
+            elif command == "start_p":
+                self._run_overhang("p")
 
 
 def main(args=None):
