@@ -59,8 +59,12 @@ On the `jazzy` branch, `rmw_response.cpp` still returns `RMW_RET_ERROR` for
 3. The client resend in `cm_client.py` and `print_head.py` can stay. It is
    safe when a reply is dropped after a successful `switch_controller`:
    state is read before the call is sent again. This tree does not call
-   `load_controller` or `configure_controller`. Spawners are the upstream
-   `controller_manager` spawner.
+   `load_controller` or `configure_controller` itself. The launch uses the
+   upstream `controller_manager` spawner, which gives up after 3 dropped
+   replies. `retry_spawner` runs that spawner again until it exits 0 or the
+   180 s bring-up budget ends. The spawner lists controllers before it
+   loads, configures, or switches, so a repeated run does not send a second
+   state change when the first one already took effect.
 
 ## Scope
 
