@@ -10,6 +10,9 @@
 # hardware.
 # Base digest and the original apt versions pinned 2026-11-30 (America/Phoenix)
 # from coopfab-sim:jazzy / ros:jazzy-ros-base-noble.
+# ROS debs come from the 2026-11-16 Jazzy snapshot, not packages.ros.org.
+# That snapshot key expires 2027-06-01. Snapshots get no security updates
+# and are kept for at least six months.
 # gz-* vendor, sdformat-vendor, and rviz pins match dpkg-query on that image
 # (2026-12-04).
 # SO-101 description: https://github.com/ros-physical-ai/ros2_so_arm
@@ -25,8 +28,57 @@ ENV ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 ENV GZ_IP=127.0.0.1
 ENV GZ_PARTITION=coopfab
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+COPY docker/ros-snapshots-archive-keyring.asc /tmp/ros-snapshots-archive-keyring.asc
+
+# The snapshot repository is signed by its own key. The build fails unless
+# that keyring has exactly one primary fingerprint.
+RUN <<'EOF'
+set -eux
+install -d -m 0755 /etc/apt/keyrings
+gpg --dearmor --output /etc/apt/keyrings/ros-snapshots-archive-keyring.gpg /tmp/ros-snapshots-archive-keyring.asc
+rm -f /tmp/ros-snapshots-archive-keyring.asc
+primaries=$(gpg --show-keys --with-colons /etc/apt/keyrings/ros-snapshots-archive-keyring.gpg | awk -F: '
+  $1 == "pub" { want = 1; next }
+  $1 == "fpr" && want { print $10; want = 0; n++; next }
+  $1 == "sub" { want = 0 }
+  END { if (n != 1) exit 1 }
+')
+test "$primaries" = "4B63CF8FDE49746E98FA01DDAD19BAB3CBF125EA"
+apt-get remove -y ros2-apt-source
+if grep -R -n 'packages.ros.org' /etc/apt/sources.list /etc/apt/sources.list.d; then
+  echo "live ROS repo is still configured" >&2
+  exit 1
+fi
+cat >/etc/apt/sources.list.d/ros2-snapshots.sources <<'SRC'
+Types: deb
+URIs: http://snapshots.ros.org/jazzy/2026-11-16/ubuntu
+Suites: noble
+Components: main
+Signed-By: /etc/apt/keyrings/ros-snapshots-archive-keyring.gpg
+SRC
+apt-get update
+found=0
+for rel in /var/lib/apt/lists/*snapshots.ros.org*Release; do
+  if [ ! -f "$rel" ]; then
+    continue
+  fi
+  found=1
+  if grep -q '^Valid-Until:' "$rel"; then
+    until=$(grep '^Valid-Until:' "$rel" | head -1 | sed 's/^Valid-Until: *//')
+    until_epoch=$(date -u -d "$until" +%s)
+    now=$(date -u +%s)
+    if [ "$until_epoch" -lt "$now" ]; then
+      echo "snapshot Valid-Until expired: $until" >&2
+      exit 1
+    fi
+  fi
+done
+test "$found" -eq 1
+if find /var/lib/apt/lists -name '*packages.ros.org*' | grep -q .; then
+  echo "live ROS package lists were fetched" >&2
+  exit 1
+fi
+apt-get install -y --no-install-recommends \
         git=1:2.43.0-1ubuntu7.4 \
         python3-colcon-common-extensions=0.3.0-100 \
         python3-pytest=7.4.4-1 \
@@ -73,8 +125,9 @@ RUN apt-get update \
         ros-jazzy-rviz-default-plugins=14.1.24-1noble.20261105.110836 \
         ros-jazzy-rviz-ogre-vendor=14.1.24-1noble.20260911.033743 \
         ros-jazzy-rviz-rendering=14.1.24-1noble.20261031.122134 \
-        ros-jazzy-rviz2=14.1.24-1noble.20261105.153247 \
-    && rm -rf /var/lib/apt/lists/*
+        ros-jazzy-rviz2=14.1.24-1noble.20261105.153247
+rm -rf /var/lib/apt/lists/*
+EOF
 
 # Fetch the pinned ros2_so_arm commit and install only so_arm101_description.
 # Meshes stay in the image install space; they are not vendored into the repo.
