@@ -566,8 +566,10 @@ def build_manifest(
     result,
     report_name,
     bag_dir,
+    seam=None,
+    executed_path=None,
 ):
-    return {
+    document = {
         "input_sha256": sha256_file(stl_path),
         "slicer": SLICER_NAME,
         "slicer_version": slicer_version,
@@ -577,6 +579,11 @@ def build_manifest(
         "report": report_name,
         "bag": bag_dir,
     }
+    if executed_path is not None:
+        document["executed_path"] = executed_path
+    if seam is not None:
+        document["seam"] = seam
+    return document
 
 
 def layer_box(points):

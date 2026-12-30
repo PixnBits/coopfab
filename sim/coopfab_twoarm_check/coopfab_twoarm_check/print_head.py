@@ -18,6 +18,7 @@ arm's FollowJointTrajectory goal. Commanded motion then stops.
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -44,6 +45,24 @@ from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from visualization_msgs.msg import Marker
 
 from coopfab_twoarm_check.cm_client import switch_idempotent
+from coopfab_twoarm_check.coop import (
+    GATE_LABEL,
+    INTRUSION_TARGET_M,
+    NO_MOTION_JOINT_SPAN_RAD,
+    SEAM,
+    ZoneLock,
+    bed_box,
+    build_cells,
+    build_coop_report,
+    build_intrusion_report,
+    joint_span_rad,
+    mark_done,
+    open_cells,
+    pending_cells,
+    plate_size_mm,
+    reassign_unfinished,
+    seam_manifest,
+)
 from coopfab_twoarm_check.loop import (
     build_manifest,
     build_report,
@@ -59,6 +78,7 @@ from coopfab_twoarm_check.loop import (
     surface_box,
     world_layers,
     world_motions,
+    write_box_stl,
 )
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
@@ -163,6 +183,17 @@ class FakePrintHead(Node):
         self._count_loop_goals = False
         self._loop_goals = 0
         self._loop_object_ids = []
+        self._lock = None
+        self._lock_cursor = 0
+        self._observe_lock = False
+        self._track_clearance = False
+        self._min_clearance = float("inf")
+        self._clearance_samples = 0
+        self._split_deposits = False
+        self._arm_deposits = {"left": [], "right": []}
+        self._last_fault_stop = None
+        self._coop_bed = None
+        self._coop_seeds = {}
         self._ctrl_states = {}
         self._ctrl_future = None
         self._ctrl_next_send = 0.0
@@ -253,6 +284,7 @@ class FakePrintHead(Node):
         # Constant timeout so the executor keeps walking the current ready
         # set down to service clients instead of rebuilding it.
         self._executor.spin_once(timeout_sec=0.05)
+        self._sample_clearance()
 
     def _spin_trace(self):
         # The trace used to take one callback, then spin_until_future_complete
@@ -272,7 +304,25 @@ class FakePrintHead(Node):
             if self.get_clock().now().nanoseconds != before:
                 for _extra in range(8):
                     self._executor.spin_once(timeout_sec=0.0)
+                self._sample_clearance()
                 return
+        self._sample_clearance()
+
+    def _sample_clearance(self):
+        """Nozzle gap and band occupancy. Off during checks G and H."""
+        if not self._track_clearance and not self._observe_lock:
+            return
+        left = self._lookup_tcp("left")
+        right = self._lookup_tcp("right")
+        if left is None or right is None:
+            return
+        if self._track_clearance:
+            gap = _dist(left, right)
+            if gap < self._min_clearance:
+                self._min_clearance = gap
+            self._clearance_samples += 1
+        if self._observe_lock and self._lock is not None:
+            self._lock.observe(in_band(left), in_band(right))
 
     def _spin(self, seconds):
         end = time.monotonic() + seconds
@@ -372,10 +422,12 @@ class FakePrintHead(Node):
         msg.pose.orientation.w = 1.0
         self._desired_pubs[side].publish(msg)
 
-    def _append_deposit(self, point):
+    def _append_deposit(self, point, side=None):
         item = Point()
         item.x, item.y, item.z = (float(point[0]), float(point[1]), float(point[2]))
         self._deposit_points.append(item)
+        if self._split_deposits and side in ("left", "right"):
+            self._arm_deposits[side].append((item.x, item.y, item.z))
         self._marker.header.stamp = self.get_clock().now().to_msg()
         self._marker.points = list(self._deposit_points)
         self._deposit_pub.publish(self._marker)
@@ -679,7 +731,7 @@ class FakePrintHead(Node):
             point.accelerations = []
         return retimed
 
-    def _stamp_and_send(self, side, trajectory, deposit, segment, fault_watch):
+    def _stamp_and_send(self, side, trajectory, deposit, segment, fault_watch, fault_prefix="H"):
         if self._count_loop_goals:
             self._loop_goals += 1
         client = self._actions[side]
@@ -726,12 +778,12 @@ class FakePrintHead(Node):
                 if deposit and elapsed >= 0.0:
                     actual = self._measured_tcp(side)
                     if actual is not None:
-                        self._append_deposit(actual)
+                        self._append_deposit(actual, side=side)
                         errors.append(_dist(actual, desired))
             if fault_watch is not None and not announced and elapsed >= 0.0:
                 start, end = segment
                 self._publish(
-                    "H motion started "
+                    f"{fault_prefix} motion started "
                     f"moving={side} fault_watch={fault_watch}_joint_trajectory_controller "
                     f"x0={start[0]:.4f} y0={start[1]:.4f} z0={start[2]:.4f} "
                     f"x1={end[0]:.4f} y1={end[1]:.4f} z1={end[2]:.4f}"
@@ -746,7 +798,7 @@ class FakePrintHead(Node):
                     # sample where the watched controller is not active.
                     t_fault = fault_time.nanoseconds / 1e9
                     self._publish(
-                        f"H fault seen watch={watch_name} state={watched} "
+                        f"{fault_prefix} fault seen watch={watch_name} state={watched} "
                         f"t_fault_sim_s={t_fault:.6f}"
                     )
                     handle.cancel_goal_async()
@@ -771,15 +823,23 @@ class FakePrintHead(Node):
                 break
         if fault_watch is not None:
             if stop_dt is None or fault_time is None or quiet_since is None:
-                raise RuntimeError("H motion finished before the arm fault was injected")
+                raise RuntimeError(f"{fault_prefix} motion finished before the arm fault was injected")
             # Same definition the launch test logs as dt_sim_s: sim clock at
             # the first inactive controller sample, to sim clock at the first
             # sample with peak |velocity| <= VEL_STOP_RAD_S.
             t_fault = round(fault_time.nanoseconds / 1e9, 6)
             t_stop = round(quiet_since.nanoseconds / 1e9, 6)
             stop_dt = round(t_stop - t_fault, 6)
+            tcp = self._measured_tcp(side)
+            self._last_fault_stop = {
+                "arm": side,
+                "in_band": bool(tcp is not None and in_band(tcp)),
+                "watch": fault_watch,
+                "dt_sim_s": stop_dt,
+                "tcp_m": None if tcp is None else [round(float(value), 6) for value in tcp],
+            }
             self._publish(
-                f"H stopped moving={side} dt_sim_s={stop_dt:.6f} "
+                f"{fault_prefix} stopped moving={side} dt_sim_s={stop_dt:.6f} "
                 f"t_fault_sim_s={t_fault:.6f} t_stop_sim_s={t_stop:.6f}"
             )
             return errors
@@ -938,7 +998,18 @@ class FakePrintHead(Node):
             json.dump(document, handle, indent=2, sort_keys=True)
             handle.write("\n")
 
-    def _write_loop_files(self, report_dir, document, stl, version, settings_sha, commit, result):
+    def _write_loop_files(
+        self,
+        report_dir,
+        document,
+        stl,
+        version,
+        settings_sha,
+        commit,
+        result,
+        seam=None,
+        executed_path=None,
+    ):
         report_path = os.path.join(report_dir, "report.json")
         self._write_json(report_path, document)
         manifest = build_manifest(
@@ -949,6 +1020,8 @@ class FakePrintHead(Node):
             result,
             "report.json",
             getattr(self, "_loop_bag_dir", None),
+            seam=seam,
+            executed_path=executed_path,
         )
         self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
         return report_path
@@ -994,34 +1067,39 @@ class FakePrintHead(Node):
         with open(qos_path, "w", encoding="utf-8") as handle:
             handle.write("\n".join(lines))
         log_path = os.path.join(report_dir, "bag_record.log")
-        self._loop_bag_log = open(log_path, "w", encoding="utf-8")
+        self._loop_bag_log_path = log_path
+        self._loop_bag_log = open(log_path, "w", encoding="utf-8", buffering=1)
         self._loop_bag_dir = bag_dir
+        command = [
+            "ros2",
+            "bag",
+            "record",
+            "-s",
+            "mcap",
+            "-o",
+            bag_dir,
+            "--qos-profile-overrides-path",
+            qos_path,
+            "/joint_states",
+            "/clock",
+            "/coopfab/deposited_path",
+            "/coopfab/commanded_extrusion_rate",
+            "/coopfab/commanded_tcp_speed",
+            "/coopfab/print_status",
+            "/monitored_planning_scene",
+        ]
+        if shutil.which("stdbuf"):
+            command = ["stdbuf", "-oL", "-eL", *command]
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
         self._loop_bag = subprocess.Popen(
-            [
-                "ros2",
-                "bag",
-                "record",
-                "-s",
-                "mcap",
-                "-o",
-                bag_dir,
-                "--qos-profile-overrides-path",
-                qos_path,
-                "/joint_states",
-                "/clock",
-                "/coopfab/deposited_path",
-                "/coopfab/commanded_extrusion_rate",
-                "/coopfab/commanded_tcp_speed",
-                "/coopfab/print_status",
-                "/monitored_planning_scene",
-            ],
+            command,
             stdout=self._loop_bag_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            env=env,
         )
-        time.sleep(0.5)
-        if self._loop_bag.poll() is not None:
-            raise RuntimeError(f"ros2 bag record exited early, see {log_path}")
+        self._wait_for_joint_states_bag()
 
     def _stop_loop_bag(self):
         proc = getattr(self, "_loop_bag", None)
@@ -1048,6 +1126,45 @@ class FakePrintHead(Node):
             log.close()
             self._loop_bag_log = None
         self._loop_bag = None
+
+    def _wait_for_joint_states_bag(self):
+        """Block until the recorder is subscribed, then let a few messages land.
+
+        Check J used to stop the bag before the recorder subscribed, so the
+        bag could omit /joint_states. The log line is the subscription itself.
+        """
+        needle = "Subscribed to topic '/joint_states'"
+        log_path = self._loop_bag_log_path
+        deadline = time.monotonic() + 30.0
+        text = ""
+        while time.monotonic() < deadline:
+            self._spin(0.2)
+            try:
+                with open(log_path, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                text = ""
+            if needle in text:
+                self._spin(0.5)
+                return
+            proc = self._loop_bag
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(f"bag recorder exited before subscribing: {text[-1000:]}")
+        raise RuntimeError(f"bag recorder did not subscribe to /joint_states: {text[-1000:]}")
+
+    def _arm_joint_positions(self):
+        names = arm_joint_names("left") + arm_joint_names("right")
+        if any(name not in self._pos for name in names):
+            return None
+        return {name: float(self._pos[name]) for name in names}
+
+    def _annotate_joint_span(self, path, span):
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        document["joint_span_rad"] = None if span is None else round(float(span), 6)
+        document["no_motion_budget_rad"] = NO_MOTION_JOINT_SPAN_RAD
+        document["no_motion_label"] = GATE_LABEL
+        self._write_json(path, document)
 
     def _loop_seed(self):
         """First left seed that can trace an in-band line. No motion."""
@@ -1091,6 +1208,11 @@ class FakePrintHead(Node):
         return None
 
     def _activate_left(self):
+        self._activate_arm("left")
+
+    def _activate_arm(self, side):
+        name = f"{side}_joint_trajectory_controller"
+
         def _spin(future, timeout):
             self._executor.spin_until_future_complete(future, timeout_sec=timeout)
 
@@ -1099,12 +1221,12 @@ class FakePrintHead(Node):
             self._list_controllers,
             self._switch_controllers,
             [],
-            ["left_joint_trajectory_controller"],
+            [name],
             30.0,
         )
         if not response.ok:
-            raise RuntimeError(f"left trajectory controller did not activate: {response.message}")
-        self._publish("loop_controller left_joint_trajectory_controller=active")
+            raise RuntimeError(f"{name} did not activate: {response.message}")
+        self._publish(f"loop_controller {name}=active")
 
     def _add_box(self, object_id, size, center):
         primitive = SolidPrimitive()
@@ -1154,6 +1276,40 @@ class FakePrintHead(Node):
         if not response.success:
             raise RuntimeError("planning scene did not remove the previous loop objects")
 
+    def _remove_one_object(self, object_id):
+        self._loop_object_ids = [item for item in self._loop_object_ids if item != object_id]
+        item = CollisionObject()
+        item.header.frame_id = "world"
+        item.id = object_id
+        item.operation = CollisionObject.REMOVE
+        scene = PlanningScene()
+        scene.is_diff = True
+        scene.world.collision_objects = [item]
+        request = ApplyPlanningScene.Request()
+        request.scene = scene
+        response = self._call(self._scene_client, request, 30.0)
+        if not response.success:
+            raise RuntimeError(f"planning scene did not remove {object_id}")
+
+    def _plan_away_from_bed(self, side, goal):
+        """Park without the placeholder bed in the start state.
+
+        At nozzle height the gripper mesh intersects that box, so MoveIt
+        aborts a departure that starts on the plate. The bed goes back
+        before the next approach.
+        """
+        bed = self._coop_bed
+        if bed is None:
+            self._plan_to_joints(side, goal)
+            return
+        object_id, size, center = bed
+        self._remove_one_object(object_id)
+        self._publish(f"scene_object id={object_id} removed_for=park")
+        try:
+            self._plan_to_joints(side, goal)
+        finally:
+            self._add_box(object_id, size, center)
+
     def _clear_deposit(self):
         self._deposit_points = []
         self._marker.action = Marker.DELETEALL
@@ -1170,12 +1326,14 @@ class FakePrintHead(Node):
         self._speed_pub.publish(speed)
         self._rate_pub.publish(rate)
 
-    def _execute_leg(self, target, deposit):
-        cursor = self._fk_nozzle("left", self._pos)
+    def _execute_leg(self, target, deposit, side="left", fault_watch=None, fault_prefix="H"):
+        cursor = self._fk_nozzle(side, self._pos)
         if _dist(cursor, target) <= 0.0003:
-            return
+            if fault_watch is not None:
+                raise RuntimeError("fault leg has no motion")
+            return "there"
         samples, achieved = self._jacobian_line(
-            "left",
+            side,
             cursor,
             target,
             dict(self._pos),
@@ -1185,16 +1343,24 @@ class FakePrintHead(Node):
         if len(samples) < 2 or _dist(achieved, target) > 0.0015:
             short = _dist(achieved, target)
             raise RuntimeError(f"loop leg stopped {short:.4f} m short of {target}")
-        trajectory = self._joints_trajectory("left", samples)
+        trajectory = self._joints_trajectory(side, samples)
         duration = max(_dist(cursor, achieved) / PRINT_SPEED_M_S, 0.4)
+        # The launch test needs a few seconds to deactivate the peer
+        # controller after the motion-started line. Check H times its own line.
+        if fault_watch is not None and fault_prefix != "H":
+            duration = max(duration, 5.0)
         self._retime(trajectory, duration)
         self._stamp_and_send(
-            "left",
+            side,
             trajectory,
             deposit=deposit,
             segment=(cursor, achieved),
-            fault_watch=None,
+            fault_watch=fault_watch,
+            fault_prefix=fault_prefix,
         )
+        if fault_watch is not None:
+            return "fault"
+        return "ok"
 
     def _execute_motions(self, motions, layers, fault, mode):
         self._remove_loop_objects()
@@ -1290,9 +1456,11 @@ class FakePrintHead(Node):
         goals = self._loop_goals
         report = outcome["report"]
         if outcome["rejected"]:
+            span = outcome.get("joint_span_rad")
+            span_text = "" if span is None else f" joint_span_rad={span:.6f}"
             self._publish(
                 f"{label} rejected reason=unreachable detail={outcome['detail']} "
-                f"goals={goals} report={report}"
+                f"goals={goals}{span_text} report={report}"
             )
             return
         passed = "true" if outcome["passed"] else "false"
@@ -1320,10 +1488,18 @@ class FakePrintHead(Node):
         self._count_loop_goals = False
         self._loop_bag = None
         self._cad_seed = None
+        start_joints = None
         try:
             self._start_loop_bag(report_dir)
             self._spin(0.3)
+            if mode == "j":
+                start_joints = self._arm_joint_positions()
             outcome = self._cad_prepare_and_run(mode, fault, report_dir)
+            if mode == "j":
+                span = joint_span_rad(start_joints, self._arm_joint_positions())
+                outcome["joint_span_rad"] = span
+                if span is not None and os.path.isfile(outcome["report"]):
+                    self._annotate_joint_span(outcome["report"], span)
             # Close the bag before the status line. The launch test reads
             # the bag as soon as that line arrives.
             self._stop_loop_bag()
@@ -1333,12 +1509,18 @@ class FakePrintHead(Node):
             report_path = os.path.join(report_dir, "report.json")
             if not os.path.isfile(report_path):
                 self._write_json(report_path, build_unreachable_report("error"))
+            span = None
+            if mode == "j":
+                span = joint_span_rad(start_joints, self._arm_joint_positions())
+                if span is not None and os.path.isfile(report_path):
+                    self._annotate_joint_span(report_path, span)
             self._stop_loop_bag()
             detail = "error"
+            span_text = "" if span is None else f" joint_span_rad={span:.6f}"
             if self._loop_goals == 0:
                 self._publish(
                     f"{label} rejected reason=unreachable detail={detail} "
-                    f"goals=0 report={report_path}"
+                    f"goals=0{span_text} report={report_path}"
                 )
             else:
                 self._publish(
@@ -1348,6 +1530,370 @@ class FakePrintHead(Node):
             self._publish(f"loop error {type(exc).__name__}: {exc}")
         finally:
             self._count_loop_goals = False
+            self._stop_loop_bag()
+
+    def _flush_lock_events(self):
+        while self._lock is not None and self._lock_cursor < len(self._lock.events):
+            event = self._lock.events[self._lock_cursor]
+            self._lock_cursor += 1
+            holder = event.get("holder") or "none"
+            reason = event.get("reason") or "none"
+            self._publish(
+                f"lock {event['event']} arm={event['arm']} holder={holder} reason={reason}"
+            )
+
+    def _grant(self, side, peer_in_band):
+        if not self._lock.grant(side, peer_in_band):
+            self._flush_lock_events()
+            raise RuntimeError(f"lock grant refused for {side}")
+        self._flush_lock_events()
+        self._observe_lock = True
+        self._track_clearance = True
+
+    def _release(self, side):
+        if not self._lock.release(side):
+            self._flush_lock_events()
+            raise RuntimeError(f"lock release refused for {side}")
+        self._flush_lock_events()
+
+    def _opposite(self, side):
+        return "right" if side == "left" else "left"
+
+    def _nozzle(self, side):
+        point = self._lookup_tcp(side)
+        if point is not None:
+            return point
+        return self._fk_nozzle(side, self._pos)
+
+    def _coop_park(self, side):
+        """Move ``side`` to the ready pose and drop the lock once it is outside."""
+        ready = ready_joints(side)
+        point = self._nozzle(side)
+        parked = self._near(ready, 0.08) and not in_band(point)
+        if parked and self._lock.holder != side:
+            return
+        other = self._opposite(side)
+        if in_band(self._nozzle(other)):
+            raise RuntimeError(f"cannot park {side} while {other} is in the band")
+        if self._lock.holder is None:
+            self._grant(side, False)
+        elif self._lock.holder != side:
+            raise RuntimeError(f"lock held by {self._lock.holder} during park of {side}")
+        if not parked:
+            self._publish(f"parking {side} outside the band")
+            self._plan_away_from_bed(side, ready)
+            point = self._nozzle(side)
+            if in_band(point):
+                raise RuntimeError(f"parked {side} nozzle is still in the band at {point}")
+        if self._lock.holder == side:
+            self._release(side)
+
+    def _coop_acquire(self, side):
+        if self._lock.holder == side:
+            self._observe_lock = True
+            return
+        other = self._opposite(side)
+        if self._lock.holder == other or in_band(self._nozzle(other)):
+            if in_band(self._nozzle(side)) and in_band(self._nozzle(other)):
+                raise RuntimeError("both arms are in the band")
+            self._coop_park(other)
+        self._grant(side, in_band(self._nozzle(other)))
+
+    def _coop_clear_band(self):
+        left_in = in_band(self._nozzle("left"))
+        right_in = in_band(self._nozzle("right"))
+        if left_in and right_in:
+            raise RuntimeError("both arms started in the band")
+        order = ("left", "right") if left_in or not right_in else ("right", "left")
+        for side in order:
+            self._coop_park(side)
+
+    def _coop_release_if_held(self, side):
+        if self._lock is not None and self._lock.holder == side:
+            self._coop_park(side)
+
+    def _closest_inband_seed(self, side, target):
+        best = None
+        best_dist = float("inf")
+        seen = 0
+        for values in sample_joint_values(side):
+            seed = self._seed_state(side, values)
+            try:
+                start = self._fk_nozzle(side, seed)
+            except RuntimeError as exc:
+                self._publish(f"coop seed skipped: {exc}")
+                continue
+            if not in_band(start):
+                continue
+            seen += 1
+            dist = _dist(start, target)
+            if dist < best_dist and self._valid(seed):
+                best_dist = dist
+                best = seed
+            if best is not None and best_dist <= 0.015:
+                break
+            if seen >= 16 and best is not None:
+                break
+        if best is None:
+            raise RuntimeError(f"no in-band seed for {side} near {target}")
+        self._publish(f"coop seed side={side} dist_m={best_dist:.4f}")
+        return best
+
+    def _coop_seed(self, side, target):
+        cached = self._coop_seeds.get(side)
+        if cached is not None:
+            return cached
+        seed = self._closest_inband_seed(side, target)
+        self._coop_seeds[side] = seed
+        return seed
+
+    def _approach_seed(self, side, seed):
+        goal = {name: seed[name] for name in arm_joint_names(side)}
+        if self._near(goal, ARRIVE_JOINT_TOL_RAD):
+            return
+        # A fault stops on the plate. That pose intersects the placeholder
+        # bed, so MoveIt will not plan from it. The Jacobian walker stays
+        # in the band and reaches the next cell from here.
+        if in_band(self._nozzle(side)):
+            self._publish(f"coop approach side={side} already_in_band=true")
+            return
+        self._publish(f"coop approach side={side}")
+        self._plan_to_joints(side, goal)
+
+    def _print_cells(self, side, rows, seed, fault_watch=None, fault_prefix="H"):
+        self._coop_acquire(side)
+        self._approach_seed(side, seed)
+        armed = fault_watch is not None
+        for cell in rows:
+            self._publish_loop_rates(False)
+            self._execute_leg(cell["start"], False, side=side)
+            watch = fault_watch if armed else None
+            self._publish_loop_rates(True)
+            status = self._execute_leg(
+                cell["end"],
+                True,
+                side=side,
+                fault_watch=watch,
+                fault_prefix=fault_prefix,
+            )
+            if status == "fault":
+                return "fault"
+            armed = False
+            mark_done(cell, side)
+        return "ok"
+
+    def _print_side_layer(self, side, layer, cells, seed, fault_watch=None, fault_prefix="H"):
+        rows = pending_cells(cells, side, layer)
+        if not rows:
+            return "empty"
+        status = self._print_cells(
+            side, rows, seed, fault_watch=fault_watch, fault_prefix=fault_prefix
+        )
+        if status == "fault":
+            return "fault"
+        self._coop_release_if_held(side)
+        return "ok"
+
+    def _slice_coop_plate(self, report_dir):
+        stl = os.path.join(report_dir, "plate.stl")
+        write_box_stl(stl, plate_size_mm(), "coopfab_coop_plate")
+        version, settings_sha, _gcode, _command = slice_stl(
+            stl,
+            self._share("config", "slic3r.ini"),
+            self._share("config", "empty.gcode"),
+            self._share("config", "empty.gcode"),
+            os.path.join(report_dir, "part.gcode"),
+        )
+        return stl, version, settings_sha
+
+    def _reset_coop_run(self, mode):
+        self._loop_goals = 0
+        # Count N as well, so a trajectory sent during the refusal increments
+        # goals. The joint span is still the proof that nothing moved.
+        self._count_loop_goals = mode in ("l", "m", "n")
+        self._loop_bag = None
+        self._last_fault_stop = None
+        self._lock = ZoneLock()
+        self._lock_cursor = 0
+        self._observe_lock = False
+        self._track_clearance = False
+        self._min_clearance = float("inf")
+        self._clearance_samples = 0
+        self._split_deposits = False
+        self._arm_deposits = {"left": [], "right": []}
+
+    def _run_coop(self, mode):
+        """Checks L and M. The seam path is ours; slic3r only stamps the manifest."""
+        label = {"l": "L", "m": "M"}[mode]
+        fault_name = "right_arm_controller_deactivated" if mode == "m" else None
+        report_dir = self._loop_dir(mode)
+        os.makedirs(report_dir, exist_ok=True)
+        self._reset_coop_run(mode)
+        try:
+            self._start_loop_bag(report_dir)
+            stl, version, settings_sha = self._slice_coop_plate(report_dir)
+            cells = build_cells(include_unreachable=(mode == "m"))
+            commit = read_commit(REPO)
+            self._activate_arm("left")
+            self._activate_arm("right")
+            self._remove_loop_objects()
+            self._clear_deposit()
+            self._split_deposits = True
+            self._track_clearance = True
+            size, center = bed_box()
+            bed_id = f"placeholder_build_surface_{mode}"
+            self._coop_bed = (bed_id, size, center)
+            self._add_box(bed_id, size, center)
+            self._coop_clear_band()
+            target = (
+                SEAM["origin_x_m"] + 0.5 * SEAM["size_x_m"],
+                SEAM["seam_y_m"],
+                SEAM["first_layer_z_m"],
+            )
+            seeds = {side: self._coop_seed(side, target) for side in ("left", "right")}
+            if mode == "l":
+                for layer in range(SEAM["layer_count"]):
+                    for side in ("left", "right"):
+                        self._print_side_layer(side, layer, cells, seeds[side])
+            else:
+                for side in ("left", "right"):
+                    self._print_side_layer(side, 0, cells, seeds[side])
+                outcome = self._print_side_layer(
+                    "left",
+                    1,
+                    cells,
+                    seeds["left"],
+                    fault_watch="right",
+                    fault_prefix="M",
+                )
+                if outcome != "fault":
+                    raise RuntimeError("M finished the watched leg before the arm fault")
+                reassigned, failed = reassign_unfinished(cells, "right", "left")
+                self._publish(
+                    "M reassigned "
+                    f"ids={','.join(cell['id'] for cell in reassigned) or 'none'} "
+                    f"failed={','.join(cell['id'] for cell in failed) or 'none'}"
+                )
+                rows = open_cells(cells, "left")
+                if rows:
+                    self._print_cells("left", rows, seeds["left"])
+                self._coop_release_if_held("left")
+            document = build_coop_report(
+                mode,
+                cells,
+                self._arm_deposits,
+                self._lock,
+                self._min_clearance,
+                self._clearance_samples,
+                self._last_fault_stop,
+                fault_name,
+            )
+            result = "pass" if document["pass"] else "fail"
+            report_path = self._write_loop_files(
+                report_dir,
+                document,
+                stl,
+                version,
+                settings_sha,
+                commit,
+                result,
+                seam=seam_manifest(),
+                executed_path="seam_generator",
+            )
+            self._stop_loop_bag()
+            clearance = document["clearance"]["minimum_m"]
+            overlap = document["seam"]["measured_overlap_m"]
+            clearance_text = "na" if clearance is None else f"{clearance:.4f}"
+            overlap_text = "na" if overlap is None else f"{overlap:.4f}"
+            passed = "true" if document["pass"] else "false"
+            self._publish(
+                f"{label} done pass={passed} fault={document['fault'] or 'none'} "
+                f"goals={self._loop_goals} layers={document['layers']} "
+                f"clearance_m={clearance_text} "
+                f"violations={document['zone_lock']['violation_count']} "
+                f"seam_overlap_m={overlap_text} reason={document['reason'] or 'none'} "
+                f"report={report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = os.path.join(report_dir, "report.json")
+            if not os.path.isfile(report_path):
+                self._write_json(report_path, build_unreachable_report("error"))
+            self._stop_loop_bag()
+            self._publish(
+                f"{label} done pass=false fault={fault_name or 'none'} "
+                f"goals={self._loop_goals} layers=0 clearance_m=na violations=na "
+                f"seam_overlap_m=na reason=error report={report_path}"
+            )
+            self._publish(f"coop error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._split_deposits = False
+            self._track_clearance = False
+            self._observe_lock = False
+            self._coop_bed = None
+            self._stop_loop_bag()
+
+    def _run_intrusion(self):
+        """Check N. Refuse a band entry while the other arm holds the lock."""
+        report_dir = self._loop_dir("n")
+        os.makedirs(report_dir, exist_ok=True)
+        self._reset_coop_run("n")
+        try:
+            self._start_loop_bag(report_dir)
+            start = self._arm_joint_positions()
+            right = self._nozzle("right")
+            if in_band(right):
+                raise RuntimeError(f"right nozzle is in the band at {right}")
+            left = self._nozzle("left")
+            left_in = in_band(left)
+            self._grant("left", False)
+            target = INTRUSION_TARGET_M
+            admitted = self._lock.admit("right", target)
+            self._flush_lock_events()
+            if admitted:
+                raise RuntimeError("intrusion was admitted")
+            self._spin(0.4)
+            span = joint_span_rad(start, self._arm_joint_positions())
+            document = build_intrusion_report(self._lock, span, target, left_in)
+            report_path = os.path.join(report_dir, "report.json")
+            self._write_json(report_path, document)
+            manifest = {
+                "commit": read_commit(REPO),
+                "result": "pass" if document["pass"] else "fail",
+                "report": "report.json",
+                "bag": self._loop_bag_dir,
+                "seam": seam_manifest(),
+                "executed_path": "none",
+                "intrusion_target_m": [float(value) for value in target],
+            }
+            self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
+            self._stop_loop_bag()
+            span_text = "na" if span is None else f"{span:.6f}"
+            self._publish(
+                "N refused "
+                f"arm=right holder=left reason=locked "
+                f"x={target[0]:.4f} y={target[1]:.4f} z={target[2]:.4f} "
+                f"left_in_band={'true' if left_in else 'false'} "
+                f"joint_span_rad={span_text} goals={self._loop_goals} report={report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = os.path.join(report_dir, "report.json")
+            if not os.path.isfile(report_path):
+                self._write_json(report_path, build_unreachable_report("error"))
+            self._stop_loop_bag()
+            self._publish(
+                "N refused arm=right holder=none reason=error "
+                f"x={INTRUSION_TARGET_M[0]:.4f} y={INTRUSION_TARGET_M[1]:.4f} "
+                f"z={INTRUSION_TARGET_M[2]:.4f} left_in_band=na "
+                f"joint_span_rad=na goals={self._loop_goals} report={report_path}"
+            )
+            self._publish(f"intrusion error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._observe_lock = False
+            self._track_clearance = False
             self._stop_loop_bag()
 
     def run(self):
@@ -1378,6 +1924,12 @@ class FakePrintHead(Node):
             handled = command
             if command in ("start_i", "start_j", "start_k"):
                 self._run_cad_loop(command[-1])
+            elif command == "start_n":
+                self._run_intrusion()
+            elif command == "start_l":
+                self._run_coop("l")
+            elif command == "start_m":
+                self._run_coop("m")
 
 
 def main(args=None):

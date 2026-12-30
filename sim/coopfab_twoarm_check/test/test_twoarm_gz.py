@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Launch test for the headless Gazebo dual SO-101 bringup.
 
-Checks F-H run against launch/headless_gz.launch.py, not the mock launch.
+Checks F-N run against launch/headless_gz.launch.py, not the mock launch.
 A-E stay in test_twoarm.py.
 
 Check G's Cartesian tolerance is a budget measured on this sim (Gazebo
 Harmonic, Bullet Featherstone, gz_ros2_control position-to-velocity loop
 with position_proportional_gain 0.5 at the 50 Hz controller update).
 It is not a hardware repeatability spec.
+
+Check J proves the arms did not move by the joint-position span on this
+node's own /joint_states subscription and in the loop bag. goals=0 is
+recorded and is not that proof.
 """
 
 import json
@@ -40,6 +44,7 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
+from coopfab_twoarm_check.coop import CLEARANCE_THRESHOLD_M, GATE_LABEL, NO_MOTION_JOINT_SPAN_RAD
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
     COMMAND_TOPIC,
@@ -111,6 +116,9 @@ REQUIRED_BAG_TOPICS = (
     "/clock",
     "/coopfab/watchdog",
 )
+ARM_JOINT_NAMES = tuple(
+    f"{side}_{suffix}" for side in ("left", "right") for suffix in ARM_JOINT_SUFFIXES
+)
 
 
 def _topic_message_counts(metadata_text):
@@ -134,6 +142,54 @@ def _topic_message_counts(metadata_text):
         if isinstance(name, str):
             counts[name] = int(entry.get("message_count") or 0)
     return counts
+
+
+def _bag_joint_span(bag_dir, names):
+    """Max |joint change| from the first complete sample in a loop bag.
+
+    Returns (span_rad or None, /joint_states message count, complete samples).
+    A missing topic or a single sample is None: that is not a no-motion proof.
+    """
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+
+    reader = rosbag2_py.SequentialReader()
+    reader.open(
+        rosbag2_py.StorageOptions(uri=bag_dir, storage_id="mcap"),
+        rosbag2_py.ConverterOptions(
+            input_serialization_format="cdr",
+            output_serialization_format="cdr",
+        ),
+    )
+    wanted = set(names)
+    have = {}
+    base = None
+    span = 0.0
+    count = 0
+    complete = 0
+    while reader.has_next():
+        topic, data, _stamp = reader.read_next()
+        if topic != "/joint_states":
+            continue
+        count += 1
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
+        msg = deserialize_message(data, JointState)
+        for index, name in enumerate(msg.name):
+            if name in wanted and index < len(msg.position):
+                have[name] = float(msg.position[index])
+        if any(name not in have for name in names):
+            continue
+        complete += 1
+        if base is None:
+            base = {name: have[name] for name in names}
+            continue
+        delta = max(abs(have[name] - base[name]) for name in names)
+        if delta > span:
+            span = delta
+    if base is None or complete < 2:
+        return None, count, complete
+    return span, count, complete
 
 
 def _fields(line):
@@ -195,6 +251,11 @@ class _JointStateCache:
         self._vel = {}
         self._seen = {}
         self._history = deque(maxlen=500)
+        self._spanning = False
+        self._span_names = ()
+        self._span_base = None
+        self._span_max = 0.0
+        self._span_complete = 0
 
     def bind(self, node):
         # First subscription on the node, so a ready-set walk takes joints
@@ -211,6 +272,37 @@ class _JointStateCache:
             if index < len(velocities):
                 self._vel[name] = float(velocities[index])
         self._history.append((stamp, dict(self._pos)))
+        self._note_span()
+
+    def start_span(self, names):
+        """Begin an independent no-motion window over these joint names."""
+        self._span_names = tuple(names)
+        self._span_base = None
+        self._span_max = 0.0
+        self._span_complete = 0
+        self._spanning = True
+
+    def stop_span(self):
+        self._spanning = False
+
+    def span_rad(self):
+        """Max |Δ| from the first complete sample. None until two exist."""
+        if self._span_complete < 2 or self._span_base is None:
+            return None
+        return self._span_max
+
+    def _note_span(self):
+        if not self._spanning or not self._span_names:
+            return
+        if any(name not in self._pos for name in self._span_names):
+            return
+        self._span_complete += 1
+        if self._span_base is None:
+            self._span_base = {name: self._pos[name] for name in self._span_names}
+            return
+        delta = max(abs(self._pos[name] - self._span_base[name]) for name in self._span_names)
+        if delta > self._span_max:
+            self._span_max = delta
 
     def latest(self):
         return dict(self._pos), dict(self._vel), dict(self._seen)
@@ -229,7 +321,7 @@ class _JointStateCache:
 
 
 class TestTwoArmGazeboChecks(unittest.TestCase):
-    """Checks F through H. One method so the bag and the fault stay ordered."""
+    """Checks F through N. One method so the bag and the faults stay ordered."""
 
     @classmethod
     def setUpClass(cls):
@@ -415,6 +507,10 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self._check_i_loop()
         self._check_j_reject()
         self._check_k_fault()
+        # N before L and M: M leaves the right trajectory controller inactive.
+        self._check_n_intrusion()
+        self._check_l_cooperative()
+        self._check_m_reassign()
 
     def _check_f_gazebo_hardware_and_joints(self):
         self._spin_until(
@@ -881,8 +977,14 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         _write_log("check_i.log", f"Check I: pass {line}")
 
     def _check_j_reject(self):
+        # goals stays 0 because the unreachable plate never sends a trajectory.
+        # The proof is the joint span below, on this subscription and in the bag.
+        self._joints.start_span(ARM_JOINT_NAMES)
         self._publish_command("start_j")
         line = self._wait_status("J rejected", 180.0)
+        live_span = self._joints.span_rad()
+        live_complete = self._joints._span_complete
+        self._joints.stop_span()
         fields = _fields(line)
         self.assertEqual(fields.get("reason"), "unreachable", line)
         self.assertEqual(fields.get("detail"), "out_of_bounds", line)
@@ -892,8 +994,52 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self.assertEqual(document.get("reason"), "unreachable")
         self.assertEqual(document.get("detail"), "out_of_bounds")
         self.assertEqual(document.get("layers"), 0)
+        self.assertEqual(document.get("no_motion_label"), GATE_LABEL)
+        report_span = document.get("joint_span_rad")
+        self.assertIsNotNone(report_span, document)
+        self.assertLessEqual(float(report_span), NO_MOTION_JOINT_SPAN_RAD, document)
+        self.assertIsNotNone(
+            live_span,
+            f"live /joint_states span is missing ({live_complete} complete samples)",
+        )
+        self.assertLessEqual(live_span, NO_MOTION_JOINT_SPAN_RAD, "live joint span during J")
         self._assert_loop_manifest(report_path, "rejected")
-        _write_log("check_j.log", f"Check J: pass {line}")
+        bag_dir = os.path.join(os.path.dirname(report_path), "bag")
+        bag_span, bag_count, bag_complete = self._assert_bag_joint_span(bag_dir)
+        _write_log(
+            "check_j.log",
+            "Check J: pass "
+            f"live_span_rad={live_span:.6f} live_samples={live_complete} "
+            f"bag_span_rad={bag_span:.6f} bag_joint_states={bag_count} "
+            f"bag_complete={bag_complete} report_span_rad={float(report_span):.6f} "
+            f"goals={fields.get('goals')} {line}",
+        )
+
+    def _assert_bag_joint_span(self, bag_dir):
+        metadata = os.path.join(bag_dir, "metadata.yaml")
+        self.assertTrue(os.path.isfile(metadata), f"loop bag metadata missing under {bag_dir}")
+        with open(metadata, encoding="utf-8") as handle:
+            counts = _topic_message_counts(handle.read())
+        self.assertGreater(counts.get("/joint_states", 0), 0, f"/joint_states missing in {bag_dir}")
+        try:
+            span, count, complete = _bag_joint_span(bag_dir, ARM_JOINT_NAMES)
+        except Exception as exc:
+            self.fail(f"could not read /joint_states from {bag_dir}: {exc}")
+        self.assertGreater(count, 1, f"/joint_states count in {bag_dir} is {count}")
+        self.assertIsNotNone(
+            span,
+            f"bag joint span is missing (messages={count}, complete={complete}) in {bag_dir}",
+        )
+        self.assertLessEqual(span, NO_MOTION_JOINT_SPAN_RAD, f"bag joint span in {bag_dir}")
+        return span, count, complete
+
+    def _status_since(self, index):
+        return [text for _stamp, text in self._status[index:]]
+
+    def _assert_no_motion(self, bag_dir, live_span, detail):
+        self.assertIsNotNone(live_span, f"live joint span missing during {detail}")
+        self.assertLessEqual(live_span, NO_MOTION_JOINT_SPAN_RAD, f"live joint span during {detail}")
+        return self._assert_bag_joint_span(bag_dir)
 
     def _check_k_fault(self):
         before = len(self._status)
@@ -915,3 +1061,221 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             k_lines,
         )
         _write_log("check_k.log", f"Check K: pass {line}")
+
+    def _check_n_intrusion(self):
+        before = len(self._status)
+        self._joints.start_span(ARM_JOINT_NAMES)
+        self._publish_command("start_n")
+        line = self._wait_status("N refused", 180.0)
+        live_span = self._joints.span_rad()
+        live_complete = self._joints._span_complete
+        self._joints.stop_span()
+        fields = _fields(line)
+        self.assertEqual(fields.get("arm"), "right", line)
+        self.assertEqual(fields.get("holder"), "left", line)
+        self.assertEqual(fields.get("reason"), "locked", line)
+        self.assertEqual(fields.get("goals"), "0", line)
+        target = (float(fields["x"]), float(fields["y"]), float(fields["z"]))
+        self.assertTrue(in_band(target), f"intrusion target {target} is outside the band")
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertEqual(document.get("check"), "N")
+        self.assertIs(document.get("refused"), True)
+        self.assertEqual(document.get("holder"), "left")
+        self.assertEqual(document.get("no_motion_label"), GATE_LABEL)
+        self.assertEqual(document.get("zone_lock", {}).get("violation_count"), 0)
+        report_span = document.get("joint_span_rad")
+        self.assertIsNotNone(report_span, document)
+        self.assertLessEqual(float(report_span), NO_MOTION_JOINT_SPAN_RAD, document)
+        window = self._status_since(before)
+        self.assertTrue(
+            any(
+                text.startswith("lock refuse ") and "arm=right" in text and "reason=locked" in text
+                for text in window
+            ),
+            window,
+        )
+        self.assertTrue(any(text.startswith("lock grant ") and "arm=left" in text for text in window), window)
+        self.assertFalse(
+            any(
+                text.startswith("coop approach ")
+                or text.startswith("trace_begin ")
+                or text.startswith("loop_approach ")
+                for text in window
+            ),
+            window,
+        )
+        bag_dir = os.path.join(os.path.dirname(report_path), "bag")
+        bag_span, bag_count, bag_complete = self._assert_no_motion(bag_dir, live_span, "N")
+        manifest_path = os.path.join(os.path.dirname(report_path), "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertEqual(manifest.get("result"), "pass")
+        self.assertEqual(manifest.get("executed_path"), "none")
+        self.assertNotIn("slicer", manifest)
+        seam = manifest.get("seam") or {}
+        self.assertEqual(seam.get("parity"), "not_claimed")
+        self.assertIn("NoodlePrint", seam.get("citation", ""))
+        _write_log(
+            "check_n.log",
+            "Check N: pass "
+            f"live_span_rad={live_span:.6f} live_samples={live_complete} "
+            f"bag_span_rad={bag_span:.6f} bag_joint_states={bag_count} "
+            f"bag_complete={bag_complete} report_span_rad={float(report_span):.6f} "
+            f"goals={fields.get('goals')} {line}",
+        )
+
+    def _assert_coop_clearance(self, document):
+        clearance = document.get("clearance") or {}
+        self.assertEqual(clearance.get("label"), GATE_LABEL)
+        self.assertGreater(clearance.get("samples") or 0, 0, document)
+        minimum = clearance.get("minimum_m")
+        self.assertIsNotNone(minimum, document)
+        self.assertTrue(math.isfinite(float(minimum)), document)
+        self.assertGreater(
+            float(minimum),
+            CLEARANCE_THRESHOLD_M,
+            f"clearance {minimum} m is not above {CLEARANCE_THRESHOLD_M} m",
+        )
+        return float(minimum)
+
+    def _assert_seam_manifest(self, report_path, result):
+        self._assert_loop_manifest(report_path, result)
+        manifest_path = os.path.join(os.path.dirname(report_path), "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertEqual(manifest.get("executed_path"), "seam_generator")
+        seam = manifest.get("seam") or {}
+        self.assertEqual(seam.get("style"), "rectangular_tabs")
+        self.assertEqual(seam.get("parity"), "not_claimed")
+        self.assertIn("NoodlePrint", seam.get("citation", ""))
+        for key in ("tooth_pitch_m", "tooth_depth_m", "layer_count", "origin_x_m", "seam_y_m"):
+            self.assertIn(key, seam, seam)
+        return manifest
+
+    def _check_l_cooperative(self):
+        before = len(self._status)
+        self._publish_command("start_l")
+        line = self._wait_status("L done", 600.0)
+        fields = _fields(line)
+        self.assertEqual(fields.get("pass"), "true", line)
+        self.assertGreater(int(fields.get("goals", "0")), 0, line)
+        self.assertEqual(fields.get("violations"), "0", line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertEqual(document.get("check"), "L")
+        for arm in ("left", "right"):
+            block = document.get("arms", {}).get(arm) or {}
+            self.assertIs(block.get("pass"), True, document.get("arms"))
+            self.assertGreaterEqual(block.get("deposited_points") or 0, 2, block)
+        seam = document.get("seam") or {}
+        self.assertIs(seam.get("interlocking"), True, seam)
+        self.assertIs(seam.get("covered"), True, seam)
+        self.assertGreater(seam.get("measured_overlap_m") or 0.0, 0.0, seam)
+        self.assertEqual(document.get("zone_lock", {}).get("violation_count"), 0)
+        grants = document.get("zone_lock", {}).get("grants") or []
+        releases = document.get("zone_lock", {}).get("releases") or []
+        self.assertGreater(len(grants), 0, document.get("zone_lock"))
+        self.assertEqual(len(grants), len(releases), document.get("zone_lock"))
+        scheduler = document.get("scheduler") or {}
+        self.assertEqual(scheduler.get("reassigned"), [])
+        self.assertEqual(scheduler.get("unreachable"), [])
+        minimum = self._assert_coop_clearance(document)
+        self._assert_seam_manifest(report_path, "pass")
+        self._assert_loop_bag(os.path.dirname(report_path))
+        window = self._status_since(before)
+        lock_lines = [text for text in window if text.startswith("lock ")]
+        self.assertTrue(any(text.startswith("lock grant ") for text in window), lock_lines or window[-12:])
+        self.assertTrue(any(text.startswith("lock release ") for text in window), lock_lines or window[-12:])
+        _write_log(
+            "check_l.log",
+            "Check L: pass "
+            f"clearance_m={minimum:.6f} threshold_m={CLEARANCE_THRESHOLD_M:.6f} "
+            f"violations=0 seam_overlap_m={seam.get('measured_overlap_m')} "
+            f"coverage={seam.get('coverage_fraction')} grants={len(grants)} "
+            f"releases={len(releases)} {line}",
+        )
+
+    def _check_m_reassign(self):
+        before = len(self._status)
+        self._publish_command("start_m")
+        started = self._wait_status("M motion started", 600.0)
+        fields = _fields(started)
+        moving = fields["moving"]
+        watch = fields["fault_watch"]
+        self.assertEqual(moving, "left", started)
+        self.assertEqual(watch, "right_joint_trajectory_controller", started)
+        at_inject = self._fk_point(moving)
+        self.assertTrue(in_band(at_inject), f"left nozzle {at_inject} was outside the band at the fault")
+        switched = self._switch_controllers(deactivate=[watch], activate=[])
+        self.assertTrue(switched.ok, f"failed to deactivate {watch}: {switched.message}")
+
+        def _stopped():
+            return self._peak_vel(moving) <= VEL_STOP_RAD_S
+
+        quiet_since = None
+        deadline = time.monotonic() + STOP_TIMEOUT_S
+        while time.monotonic() < deadline:
+            self._spin_once()
+            if _stopped():
+                if quiet_since is None:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= 0.2:
+                    break
+            else:
+                quiet_since = None
+        self.assertIsNotNone(
+            quiet_since,
+            f"{moving} arm velocity did not decay after deactivating {watch}: peak={self._peak_vel(moving):.4f}",
+        )
+        settled = self._fk_point(moving)
+        travel = _dist(at_inject, settled)
+        # The watched extrude is a few millimetres stretched so the fault can
+        # land. Do not require a long remainder the way check H does.
+        self.assertLess(travel, 0.025, f"{moving} arm travelled {travel:.4f} m after the fault")
+        done_stop = self._wait_status("M stopped", 30.0)
+        self.assertIn(moving, done_stop)
+        line = self._wait_status("M done", 600.0)
+        done = _fields(line)
+        self.assertEqual(done.get("pass"), "true", line)
+        self.assertEqual(done.get("violations"), "0", line)
+        report_path = done["report"]
+        document = self._assert_geometric_report(
+            report_path,
+            passed=True,
+            fault="right_arm_controller_deactivated",
+        )
+        self.assertEqual(document.get("check"), "M")
+        safe = document.get("safe_stop") or {}
+        self.assertEqual(safe.get("arm"), "left", safe)
+        self.assertIs(safe.get("in_band"), True, safe)
+        for arm in ("left", "right"):
+            block = document.get("arms", {}).get(arm) or {}
+            self.assertGreaterEqual(block.get("deposited_points") or 0, 2, block)
+        self.assertEqual(document.get("zone_lock", {}).get("violation_count"), 0)
+        scheduler = document.get("scheduler") or {}
+        reassigned = scheduler.get("reassigned") or []
+        failed = scheduler.get("unreachable") or []
+        self.assertGreater(len(reassigned), 0, scheduler)
+        for cell in reassigned:
+            self.assertEqual(cell.get("state"), "done", cell)
+            self.assertEqual(cell.get("executed_by"), "left", cell)
+        self.assertGreater(len(failed), 0, scheduler)
+        for cell in failed:
+            self.assertEqual(cell.get("reason"), "unreachable", cell)
+        minimum = self._assert_coop_clearance(document)
+        self._assert_seam_manifest(report_path, "pass")
+        self._assert_loop_bag(os.path.dirname(report_path))
+        window = self._status_since(before)
+        lock_lines = [text for text in window if text.startswith("lock ") or text.startswith("M reassigned ")]
+        self.assertTrue(any(text.startswith("lock grant ") for text in window), lock_lines or window[-12:])
+        self.assertTrue(any(text.startswith("lock release ") for text in window), lock_lines or window[-12:])
+        self.assertTrue(any(text.startswith("M reassigned ") for text in window), lock_lines or window[-12:])
+        _write_log(
+            "check_m.log",
+            "Check M: pass "
+            f"travel_m={travel:.4f} clearance_m={minimum:.6f} "
+            f"threshold_m={CLEARANCE_THRESHOLD_M:.6f} "
+            f"reassigned={len(reassigned)} failed={len(failed)} "
+            f"safe_stop_in_band=true {line}",
+        )
