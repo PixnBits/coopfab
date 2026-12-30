@@ -143,8 +143,8 @@ def generate_launch_description():
         "180",
     ]
     joint_state_spawner = Node(
-        package="controller_manager",
-        executable="spawner",
+        package="coopfab_twoarm_check",
+        executable="retry_spawner",
         arguments=[
             "left_joint_state_broadcaster",
             "right_joint_state_broadcaster",
@@ -156,8 +156,8 @@ def generate_launch_description():
         output="screen",
     )
     arm_spawner = Node(
-        package="controller_manager",
-        executable="spawner",
+        package="coopfab_twoarm_check",
+        executable="retry_spawner",
         arguments=[
             "left_joint_trajectory_controller",
             "right_joint_trajectory_controller",
