@@ -3126,9 +3126,28 @@ class FakePrintHead(Node):
         self._move_left(goal)
         if step not in ("approach", "seat"):
             return
+        # The park stop is 0.05 rad/s. Sample the tip only after the joints
+        # are still inside the 0.001 rad box and much quieter, so the error
+        # is the settled pose rather than a snapshot on the way through.
+        self._wait_pred(
+            lambda: (
+                self._near(goal, ARRIVE_JOINT_TOL_RAD)
+                and self._peak_vel("left") <= 0.005
+            ),
+            15.0,
+            lambda: (
+                f"tool {step} bay={bay} did not settle "
+                f"(joint_err_rad={self._max_joint_err(goal):.4f} "
+                f"peak_vel_rad_s={self._peak_vel('left'):.4f})"
+            ),
+        )
         tip = self._measured_tool_tip("left", bay)
         error = _dist(tip, target)
-        self._publish(f"tool error step={step} bay={bay} error_m={error:.6f}")
+        self._publish(
+            f"tool error step={step} bay={bay} error_m={error:.6f} "
+            f"joint_err_rad={self._max_joint_err(goal):.4f} "
+            f"peak_vel_rad_s={self._peak_vel('left'):.4f}"
+        )
         if step == "approach":
             self._approach_errors.append(error)
         else:
