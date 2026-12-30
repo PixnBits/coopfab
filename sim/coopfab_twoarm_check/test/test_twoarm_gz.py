@@ -42,7 +42,7 @@ from moveit_msgs.msg import PlanningSceneComponents, RobotState
 from moveit_msgs.srv import GetPlanningScene, GetPositionFK, GetStateValidity
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from std_msgs.msg import Float64, String
 
 from coopfab_twoarm_check.coop import CLEARANCE_THRESHOLD_M, GATE_LABEL, NO_MOTION_JOINT_SPAN_RAD
 from coopfab_twoarm_check.overhang import (
@@ -60,6 +60,21 @@ from coopfab_twoarm_check.toolpath import (
     MIN_LINE_M,
     g_wait_outcome,
     in_band,
+)
+from coopfab_twoarm_check.pipeline import (
+    COMPONENT_ID,
+    FUNCTIONAL_RESULT_TOPIC,
+    FUNCTIONAL_TRIGGER_TOPIC,
+    JIG_ID,
+    PIPELINE_PLACEMENT_BUDGET_M,
+    PIPELINE_PRINT_PEAK_BUDGET_M,
+    PIPELINE_PRINT_RMS_BUDGET_M,
+    PIPELINE_SOLDER_BUDGET_M,
+    STAGE_NAMES,
+    STAGE_TOOLS,
+    SUPPORT_ID,
+    TEMP_TOPIC,
+    TEMP_WINDOW_C,
 )
 from coopfab_twoarm_check.tools import (
     RACK_ID,
@@ -536,6 +551,9 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self._check_s_wrong_tool()
         self._check_r_swap()
         self._check_t_fault()
+        # U is a full pass. V is a second job that halts at the solder gate.
+        self._check_u_pipeline()
+        self._check_v_fault()
 
     def _check_f_gazebo_hardware_and_joints(self):
         self._spin_until(
@@ -1812,6 +1830,242 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             f"departed=false {line}",
         )
 
+    def _stage_map(self, document):
+        return {item["name"]: item for item in document.get("stages") or []}
+
+    def _assert_pipeline_manifest(self, report_path, result, check):
+        manifest_path = os.path.join(os.path.dirname(report_path), "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertRegex(manifest.get("commit", ""), r"^[0-9a-f]{40}$")
+        env_commit = os.environ.get("COOPFAB_COMMIT", "").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", env_commit):
+            self.assertEqual(manifest["commit"], env_commit)
+        self.assertEqual(manifest.get("result"), result)
+        self.assertEqual(manifest.get("report"), "report.json")
+        self.assertEqual(manifest.get("executed_path"), "phase5_pipeline")
+        pipeline = manifest.get("pipeline") or {}
+        self.assertEqual(pipeline.get("check"), check)
+        self.assertEqual(pipeline.get("label"), "placeholder")
+        self.assertEqual((pipeline.get("tolerance") or {}).get("label"), "sim-derived")
+        geometry = pipeline.get("geometry") or {}
+        self.assertEqual(geometry.get("soldering_iron", {}).get("label"), "placeholder")
+        self.assertEqual(
+            geometry.get("soldering_iron", {}).get("tcp_offset_m"),
+            [0.0, 0.0, 0.02],
+        )
+        return manifest
+
+    def _check_u_pipeline(self):
+        before = len(self._status)
+        self._publish_command("start_u")
+        line = self._wait_status("U done", 600.0)
+        fields = _fields(line)
+        self.assertEqual(fields.get("pass"), "true", line)
+        self.assertEqual(fields.get("status"), "completed", line)
+        self.assertEqual(fields.get("failing_stage"), "none", line)
+        self.assertEqual(fields.get("not_run"), "none", line)
+        self.assertEqual(fields.get("stages"), "5", line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertEqual(document.get("check"), "U")
+        self.assertEqual(document.get("status"), "completed")
+        self.assertIs(document.get("placeholder"), True)
+        self.assertIsNone(document.get("failing_stage"))
+        self.assertEqual(document.get("not_run"), [])
+        tolerance = document.get("tolerance") or {}
+        self.assertEqual(tolerance.get("label"), "sim-derived")
+        self.assertEqual(tolerance.get("print_peak_m"), PIPELINE_PRINT_PEAK_BUDGET_M)
+        self.assertEqual(tolerance.get("print_rms_m"), PIPELINE_PRINT_RMS_BUDGET_M)
+        self.assertEqual(tolerance.get("placement_m"), PIPELINE_PLACEMENT_BUDGET_M)
+        self.assertEqual(tolerance.get("solder_pad_m"), PIPELINE_SOLDER_BUDGET_M)
+        self.assertEqual(PIPELINE_PRINT_PEAK_BUDGET_M, TOOL_TRACK_PEAK_BUDGET_M)
+        self.assertEqual(PIPELINE_PLACEMENT_BUDGET_M, TOOL_SEAT_BUDGET_M)
+        self.assertEqual(PIPELINE_SOLDER_BUDGET_M, TOOL_SEAT_BUDGET_M)
+        stages = self._stage_map(document)
+        self.assertEqual(list(stages), list(STAGE_NAMES))
+        for name in STAGE_NAMES:
+            stage = stages[name]
+            self.assertIs(stage.get("pass"), True, stage)
+            self.assertEqual(stage.get("status"), "passed", stage)
+            self.assertIs(stage.get("tool_verified"), True, stage)
+            self.assertEqual(stage.get("required_tool"), STAGE_TOOLS[name], stage)
+            self.assertEqual(stage.get("exit_mounted"), STAGE_TOOLS[name], stage)
+        printed = stages["print"]["metrics"]
+        self.assertEqual(printed.get("label"), "sim-derived")
+        self.assertGreaterEqual(printed.get("samples") or 0, 5, printed)
+        self.assertLessEqual(float(printed["peak_m"]), PIPELINE_PRINT_PEAK_BUDGET_M, printed)
+        self.assertLessEqual(float(printed["rms_m"]), PIPELINE_PRINT_RMS_BUDGET_M, printed)
+        self.assertIs(printed.get("in_band"), True, printed)
+        placed = stages["assemble"]["metrics"]
+        self.assertEqual(placed.get("label"), "sim-derived")
+        self.assertLessEqual(
+            float(placed["placement_error_m"]), PIPELINE_PLACEMENT_BUDGET_M, placed
+        )
+        self.assertIs(placed.get("component_in_world"), True, placed)
+        self.assertIs(stages["post_process"]["metrics"].get("support_removed"), True)
+        solder = stages["solder"]["metrics"]
+        self.assertEqual(solder.get("label"), "sim-derived")
+        self.assertLessEqual(float(solder["pad_error_m"]), PIPELINE_SOLDER_BUDGET_M, solder)
+        self.assertIs(solder.get("in_band"), True, solder)
+        self.assertIs(solder.get("heater_physics"), False, solder)
+        low, high = TEMP_WINDOW_C
+        self.assertGreaterEqual(float(solder["temperature_c"]), low, solder)
+        self.assertLessEqual(float(solder["temperature_c"]), high, solder)
+        functional = document.get("functional_test") or {}
+        self.assertEqual(functional.get("label"), "simulated")
+        self.assertIs(functional.get("pass"), True, functional)
+        self.assertEqual((functional.get("fields") or {}).get("continuity"), "true")
+        temperature = document.get("temperature") or {}
+        self.assertEqual(temperature.get("label"), "simulated")
+        self.assertIs(temperature.get("heater_physics"), False)
+        self.assertIs(temperature.get("in_band"), True, temperature)
+        tools = document.get("tools") or {}
+        self.assertNotEqual(
+            tools.get("soldering_iron", {}).get("tcp_offset_m"),
+            tools.get("print_head", {}).get("tcp_offset_m"),
+        )
+        self.assertNotEqual(
+            tools.get("soldering_iron", {}).get("box_m"),
+            tools.get("gripper", {}).get("box_m"),
+        )
+        attached, world = self._scene_ids()
+        self.assertIn(object_id("soldering_iron"), attached, attached)
+        self.assertNotIn(SUPPORT_ID, world, world)
+        self.assertIn(COMPONENT_ID, world, world)
+        self.assertIn(JIG_ID, world, world)
+        self.assertNotIn(COMPONENT_ID, attached, attached)
+        counts, _texts = self._assert_tool_bag(os.path.dirname(report_path), seat=True)
+        for topic in (TEMP_TOPIC, FUNCTIONAL_TRIGGER_TOPIC, FUNCTIONAL_RESULT_TOPIC):
+            self.assertGreater(counts.get(topic, 0), 0, f"{topic} missing in the U bag")
+        temps = _bag_float64(os.path.join(os.path.dirname(report_path), "bag"), TEMP_TOPIC)
+        self.assertTrue(temps, "no solder temperature samples in the U bag")
+        self.assertTrue(all(low <= value <= high for value in temps), temps)
+        manifest = self._assert_pipeline_manifest(report_path, "pass", "U")
+        manifest_stages = (manifest.get("pipeline") or {}).get("stages") or []
+        self.assertEqual([item.get("name") for item in manifest_stages], list(STAGE_NAMES))
+        self.assertTrue(all(item.get("pass") for item in manifest_stages), manifest_stages)
+        window = self._status_since(before)
+        for name in STAGE_NAMES:
+            self.assertTrue(
+                any(text.startswith(f"pipeline stage entry name={name}") for text in window),
+                window[-12:],
+            )
+            self.assertTrue(
+                any(text.startswith(f"pipeline stage exit name={name}") for text in window),
+                window[-12:],
+            )
+        _write_log(
+            "check_u.log",
+            "Check U: pass "
+            f"peak_m={printed.get('peak_m')} rms_m={printed.get('rms_m')} "
+            f"placement_m={placed.get('placement_error_m')} "
+            f"pad_m={solder.get('pad_error_m')} temp_c={solder.get('temperature_c')} "
+            f"goals={fields.get('goals')} {line}",
+        )
+
+    def _check_v_fault(self):
+        before = len(self._status)
+        self._publish_command("start_v")
+        gate = self._wait_status_prefix(("V gate", "V halted"), 600.0)
+        self.assertTrue(gate.startswith("V gate"), f"solder gate did not run: {gate}")
+        gate_at = len(self._status)
+        self._joints.start_span(ARM_JOINT_NAMES)
+        halted = self._wait_status("V halted", 90.0)
+        live_span = self._joints.span_rad()
+        live_complete = self._joints._span_complete
+        self._joints.stop_span()
+        fields = _fields(halted)
+        self.assertEqual(fields.get("pass"), "false", halted)
+        self.assertEqual(fields.get("status"), "halted", halted)
+        self.assertEqual(fields.get("failing_stage"), "solder", halted)
+        self.assertEqual(fields.get("reason"), "solder_temperature_out_of_band", halted)
+        self.assertEqual(fields.get("refusal_goals"), "0", halted)
+        self.assertEqual(fields.get("pad_moved"), "false", halted)
+        self.assertIn("functional_test", fields.get("not_run", ""), halted)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(
+            report_path,
+            passed=False,
+            fault="solder_temperature_out_of_band",
+        )
+        self.assertEqual(document.get("check"), "V")
+        self.assertEqual(document.get("status"), "halted")
+        self.assertEqual(document.get("failing_stage"), "solder")
+        self.assertEqual(document.get("reason"), "solder_temperature_out_of_band")
+        self.assertEqual(document.get("not_run"), ["functional_test"])
+        self.assertEqual(document.get("refusal_goals"), 0)
+        self.assertIs(document.get("pad_moved"), False)
+        self.assertIs(document.get("refused"), True)
+        report_span = document.get("joint_span_rad")
+        self.assertIsNotNone(report_span, document)
+        self.assertLessEqual(float(report_span), NO_MOTION_JOINT_SPAN_RAD, document)
+        self.assertIsNotNone(live_span, f"live span missing ({live_complete} samples)")
+        self.assertLessEqual(live_span, NO_MOTION_JOINT_SPAN_RAD, "live joint span during V refusal")
+        distance = document.get("pad_distance_m")
+        self.assertIsNotNone(distance, document)
+        self.assertGreater(float(distance), 0.02, document)
+        names = [item.get("name") for item in document.get("stages") or []]
+        self.assertEqual(names, ["print", "post_process", "assemble", "solder"])
+        for name in ("print", "post_process", "assemble"):
+            self.assertIs(self._stage_map(document)[name].get("pass"), True, name)
+        solder = self._stage_map(document)["solder"]
+        self.assertIs(solder.get("pass"), False, solder)
+        self.assertEqual(solder.get("exit_mounted"), "soldering_iron", solder)
+        self.assertIs(solder.get("tool_verified"), True, solder)
+        self.assertIs(solder["metrics"].get("pad_moved"), False, solder)
+        self.assertLess(float(solder["metrics"]["temperature_c"]), TEMP_WINDOW_C[0], solder)
+        functional = document.get("functional_test")
+        self.assertTrue(functional is None or functional.get("pass") is not True, functional)
+        counts, _texts = self._assert_tool_bag(os.path.dirname(report_path), seat=True)
+        self.assertGreater(counts.get(TEMP_TOPIC, 0), 0, counts)
+        self.assertEqual(counts.get(FUNCTIONAL_RESULT_TOPIC, 0), 0, counts)
+        temps = _bag_float64(os.path.join(os.path.dirname(report_path), "bag"), TEMP_TOPIC)
+        self.assertTrue(temps, "no solder temperature samples in the V bag")
+        self.assertTrue(any(value < TEMP_WINDOW_C[0] or value > TEMP_WINDOW_C[1] for value in temps), temps)
+        manifest = self._assert_pipeline_manifest(report_path, "fail", "V")
+        self.assertEqual((manifest.get("pipeline") or {}).get("failing_stage"), "solder")
+        self.assertEqual((manifest.get("pipeline") or {}).get("not_run"), ["functional_test"])
+        window = self._status_since(gate_at)
+        self.assertFalse(any(text.startswith("pipeline move") for text in window), window)
+        self.assertFalse(any(text.startswith("tool move ") for text in window), window)
+        self.assertFalse(
+            any(text.startswith("pipeline stage entry name=functional_test") for text in window),
+            window,
+        )
+        earlier = self._status_since(before)
+        self.assertTrue(
+            any(text.startswith("pipeline stage entry name=print") for text in earlier),
+            earlier[-8:],
+        )
+        _write_log(
+            "check_v.log",
+            "Check V: pass "
+            f"failing_stage=solder reason=solder_temperature_out_of_band "
+            f"refusal_goals=0 pad_moved=false pad_distance_m={distance} "
+            f"live_span_rad={live_span:.6f} live_samples={live_complete} "
+            f"report_span_rad={float(report_span):.6f} "
+            f"temp_c={solder['metrics'].get('temperature_c')} {halted}",
+        )
+
+    def _wait_status_prefix(self, prefixes, timeout):
+        found = {}
+
+        def _seen():
+            for _stamp, line in self._status:
+                for prefix in prefixes:
+                    if line.startswith(prefix):
+                        found["line"] = line
+                        return True
+            return False
+
+        self._spin_until(
+            _seen,
+            timeout,
+            f"no status starting with {prefixes!r}; last={self._status_lines()[-6:]}",
+        )
+        return found["line"]
+
 
 def _bag_strings(bag_dir, topic):
     """Payloads of std_msgs/String messages on one topic."""
@@ -1837,3 +2091,28 @@ def _bag_strings(bag_dir, topic):
         msg = deserialize_message(data, StringMsg)
         texts.append(msg.data)
     return texts
+
+
+def _bag_float64(bag_dir, topic):
+    """Payloads of std_msgs/Float64 messages on one topic."""
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+
+    reader = rosbag2_py.SequentialReader()
+    reader.open(
+        rosbag2_py.StorageOptions(uri=bag_dir, storage_id="mcap"),
+        rosbag2_py.ConverterOptions(
+            input_serialization_format="cdr",
+            output_serialization_format="cdr",
+        ),
+    )
+    values = []
+    while reader.has_next():
+        name, data, _stamp = reader.read_next()
+        if name != topic:
+            continue
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
+        msg = deserialize_message(data, Float64)
+        values.append(float(msg.data))
+    return values

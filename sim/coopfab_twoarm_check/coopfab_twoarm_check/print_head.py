@@ -78,6 +78,32 @@ from coopfab_twoarm_check.coop import (
     reassign_unfinished,
     seam_manifest,
 )
+from coopfab_twoarm_check.pipeline import (
+    COMPONENT_ID,
+    FAULT_FUNCTIONAL,
+    FAULT_SOLDER_TEMP,
+    FEEDER_ID,
+    FUNCTIONAL_RESULT_TOPIC,
+    FUNCTIONAL_TRIGGER_TOPIC,
+    JIG_ID,
+    PIPELINE_PLACEMENT_BUDGET_M,
+    PIPELINE_SOLDER_BUDGET_M,
+    SOLDER_DWELL_S,
+    STAGE_TOOLS,
+    SUPPORT_ID,
+    TEMP_FAULT_C,
+    TEMP_NOMINAL_C,
+    TEMP_TOPIC,
+    build_pipeline_manifest,
+    build_pipeline_report,
+    functional_verdict,
+    make_stage,
+    placement_ok,
+    run_pipeline,
+    solder_pad_ok,
+    solder_refusal,
+    tracking_ok,
+)
 from coopfab_twoarm_check.overhang import (
     CANDIDATES,
     STAMP_BOX_MM,
@@ -124,9 +150,11 @@ from coopfab_twoarm_check.tools import (
     execute_swap,
     execute_task,
     format_tool_event,
+    in_left_workspace,
     object_id,
     rack_geometry,
     rank_bay_pairs,
+    rank_extra_seats,
     rotate_vector,
     tool_offset,
     tool_tip,
@@ -298,9 +326,23 @@ class FakePrintHead(Node):
         self._scene_client = self._ctrl_node.create_client(ApplyPlanningScene, "/apply_planning_scene")
         self._scene_get = self._ctrl_node.create_client(GetPlanningScene, "/get_planning_scene")
         self._seat_pub = self.create_publisher(String, SEAT_TOPIC, 10)
+        self._solder_temp_c = TEMP_NOMINAL_C
+        self._solder_temp_seen = None
+        self._solder_temp_pub = self.create_publisher(Float64, TEMP_TOPIC, 10)
+        self.create_subscription(Float64, TEMP_TOPIC, self._on_solder_temp, 10)
+        self._functional_fault = False
+        self._functional_seen = None
+        self._probe_pub = self.create_publisher(String, FUNCTIONAL_TRIGGER_TOPIC, 10)
+        self.create_subscription(String, FUNCTIONAL_TRIGGER_TOPIC, self._on_probe_trigger, 10)
+        self._functional_pub = self.create_publisher(String, FUNCTIONAL_RESULT_TOPIC, 10)
+        self.create_subscription(String, FUNCTIONAL_RESULT_TOPIC, self._on_functional_result, 10)
         self._changer = ToolChanger(on_event=self._on_tool_event)
         self._bays = None
         self._rack = None
+        self._sampled_poses = []
+        self._fixtures = None
+        self._print_track = None
+        self._pipeline_refusal = None
         self._tool_scene_ready = False
         self._tool_event_cursor = 0
         self._tool_object_ids = []
@@ -2930,6 +2972,17 @@ class FakePrintHead(Node):
             spec["seat_quat"],
         )
 
+    def _place_iron_pad(self):
+        """Small shelf under the iron seat. The two-tool rack is not resized."""
+        spec = self._bays["soldering_iron"]
+        tip = spec["seat_tip"]
+        self._add_oriented_box(
+            "tool_soldering_iron_pad",
+            (0.028, 0.028, 0.006),
+            (float(tip[0]), float(tip[1]), float(tip[2]) - 0.025),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+
     def _tool_scene(self, op, tool):
         self._publish(f"tool scene op={op} tool={tool}")
         if op == "detach":
@@ -2966,6 +3019,9 @@ class FakePrintHead(Node):
         self._loop_object_ids = [item for item in self._loop_object_ids if item != RACK_ID]
         self._place_tool("print_head")
         self._attach_tool("left", "gripper")
+        if self._bays and "soldering_iron" in self._bays:
+            self._place_tool("soldering_iron")
+            self._place_iron_pad()
 
     def _state_is_valid(self, left_joints):
         return self._valid(self._with_left(left_joints))
@@ -2997,6 +3053,7 @@ class FakePrintHead(Node):
 
     def _dock_rows(self):
         rows = {name: [] for name in TOOLS}
+        self._sampled_poses = []
         values = dock_search_values()
         self._publish(f"tool search samples={len(values)}")
         for index, sample in enumerate(values):
@@ -3007,8 +3064,9 @@ class FakePrintHead(Node):
             except RuntimeError as exc:
                 self._publish(f"tool search fk_skip {exc}")
                 continue
-            for name in TOOLS:
-                tip = tool_tip(origin, quat, tool_offset(name))
+            tips = {name: tool_tip(origin, quat, tool_offset(name)) for name in TOOLS}
+            self._sampled_poses.append({"joints": joints, "quat": quat, "tips": tips})
+            for name, tip in tips.items():
                 if not dock_tip_ok(tip, lift=DOCK_LIFTS_M[0], strict=True):
                     continue
                 rows[name].append(
@@ -3021,7 +3079,8 @@ class FakePrintHead(Node):
             if index % 40 == 0:
                 self._publish(
                     f"tool search index={index} gripper_rows={len(rows['gripper'])} "
-                    f"print_rows={len(rows['print_head'])}"
+                    f"print_rows={len(rows['print_head'])} "
+                    f"iron_rows={len(rows['soldering_iron'])}"
                 )
         return rows
 
@@ -3083,8 +3142,80 @@ class FakePrintHead(Node):
                 f"gripper_lift_m={bays['gripper']['lift_m']:.3f} "
                 f"print_lift_m={bays['print_head']['lift_m']:.3f}"
             )
-            return bays
+            return self._try_add_iron(bays)
         return None
+
+    def _bay_from_row(self, name, row):
+        """Seat plus a lifted approach. None when the lift is not a dock pose."""
+        offset = tool_offset(name)
+        for lift in DOCK_LIFTS_M:
+            try:
+                joints, tip, residual = self._lift_to(row["joints"], offset, lift)
+            except RuntimeError as exc:
+                self._publish(f"tool lift skip bay={name} {exc}")
+                continue
+            if residual > 0.008 or in_band(tip) or not dock_tip_ok(tip, lift=0.0, strict=False):
+                continue
+            return {
+                "seat_joints": row["joints"],
+                "seat_tip": row["tip"],
+                "seat_quat": row["quat"],
+                "approach_joints": joints,
+                "approach_tip": tip,
+                "lift_m": lift,
+            }
+        return None
+
+    def _try_add_iron(self, bays):
+        """Add a soldering-iron bay when it keeps the gripper and print seats valid.
+
+        A rejected candidate restores the two-tool scene. Check R then sees
+        the same rack it did before this bay existed.
+        """
+        occupied = [bays["gripper"]["seat_tip"], bays["print_head"]["seat_tip"]]
+        iron_rows = []
+        for pose in self._sampled_poses:
+            tip = pose["tips"]["soldering_iron"]
+            if not dock_tip_ok(tip, lift=DOCK_LIFTS_M[0], strict=True):
+                continue
+            iron_rows.append({"tip": tip, "quat": pose["quat"], "joints": pose["joints"]})
+        left_tip = self._measured_tcp("left")
+        right_tip = self._measured_tcp("right")
+        ranked = rank_extra_seats(
+            iron_rows,
+            occupied,
+            left_tip=left_tip,
+            right_tip=right_tip,
+            limit=3,
+        )
+        self._publish(f"tool iron candidates={len(ranked)} rows={len(iron_rows)}")
+        for index, row in enumerate(ranked):
+            spec = self._bay_from_row("soldering_iron", row)
+            if spec is None:
+                self._publish(f"tool iron index={index} lift=none")
+                continue
+            trial = dict(bays)
+            trial["soldering_iron"] = spec
+            self._bays = trial
+            try:
+                valid = self._bays_valid(trial)
+            except Exception as exc:
+                self._publish(f"tool iron index={index} error={exc}")
+                valid = False
+            if not valid:
+                self._publish(f"tool iron index={index} valid=false")
+                continue
+            seat = spec["seat_tip"]
+            self._publish(
+                "tool iron accepted "
+                f"x={seat[0]:.4f} y={seat[1]:.4f} z={seat[2]:.4f} "
+                f"lift_m={spec['lift_m']:.3f}"
+            )
+            return trial
+        self._bays = bays
+        self._install_initial_scene()
+        self._publish("tool iron rejected")
+        return bays
 
     def _dock_document(self):
         if not self._bays or not self._rack:
@@ -3106,7 +3237,7 @@ class FakePrintHead(Node):
             "rack_id": RACK_ID,
             "rack_size_m": [round(float(value), 6) for value in size],
             "rack_center_m": [round(float(value), 6) for value in center],
-            "bays": {name: _bay(name) for name in TOOLS},
+            "bays": {name: _bay(name) for name in self._bays},
         }
 
     def _move_left(self, goal):
@@ -3356,7 +3487,9 @@ class FakePrintHead(Node):
             "length_m": achieved_length,
             "in_band": True,
             "start_tip_m": start,
+            "end_tip_m": achieved,
             "start_nozzle_m": nozzle,
+            "seed_joints": arrived,
         }
 
     def _run_tool_swap(self):
@@ -3577,6 +3710,735 @@ class FakePrintHead(Node):
             self._count_loop_goals = False
             self._stop_loop_bag()
 
+    def _on_solder_temp(self, msg):
+        self._solder_temp_seen = float(msg.data)
+
+    def _on_probe_trigger(self, msg):
+        """Simulated jig. A probe trigger publishes continuity and a voltage."""
+        if msg.data.strip() != "probe":
+            return
+        out = String()
+        if self._functional_fault:
+            out.data = (
+                "pass=false continuity=false voltage_v=0.000 "
+                "reason=continuity_open simulated=true"
+            )
+        else:
+            out.data = (
+                "pass=true continuity=true voltage_v=3.300 "
+                "reason=none simulated=true"
+            )
+        self._functional_pub.publish(out)
+
+    def _on_functional_result(self, msg):
+        self._functional_seen = msg.data
+
+    def _read_solder_temp(self):
+        """Publish the simulated tip temperature and wait for it to echo."""
+        self._solder_temp_seen = None
+        for _attempt in range(5):
+            msg = Float64()
+            msg.data = float(self._solder_temp_c)
+            self._solder_temp_pub.publish(msg)
+            self._spin(0.05)
+            if self._solder_temp_seen is not None:
+                return float(self._solder_temp_seen)
+        raise RuntimeError("solder temperature topic did not echo")
+
+    def _query_functional_test(self):
+        self._functional_seen = None
+        msg = String()
+        msg.data = "probe"
+        for _attempt in range(5):
+            self._probe_pub.publish(msg)
+            self._spin(0.05)
+            if self._functional_seen is not None:
+                return self._functional_seen
+        raise RuntimeError("functional test did not answer the probe trigger")
+
+    def _solve_tip(self, seed_joints, offset, target, steps=24, done_m=0.002, improve_m=0.0003):
+        """Joint pose whose tool tip approaches ``target``. No arm motion."""
+        joints = self._with_left(seed_joints)
+        names = arm_joint_names("left")
+        achieved, _origin, _quat = self._tip_of(joints, offset)
+        for _step in range(steps):
+            current, _origin, _quat = self._tip_of(joints, offset)
+            if _dist(current, target) <= done_m:
+                achieved = current
+                break
+            delta = tuple(target[index] - current[index] for index in range(3))
+            norm = _dist(delta, (0.0, 0.0, 0.0))
+            if norm > 0.008:
+                delta = tuple(value * (0.008 / norm) for value in delta)
+            step = self._tool_dq(joints, offset, delta)
+            peak = max(abs(value) for value in step) if step else 0.0
+            if peak > 0.25:
+                step = tuple(value * (0.25 / peak) for value in step)
+            trial = dict(joints)
+            for name, inc in zip(names, step):
+                trial[name] = clip_joint(name, joints[name] + inc)
+            actual, _origin, _quat = self._tip_of(trial, offset)
+            if _dist(actual, target) > _dist(achieved, target) - improve_m:
+                break
+            joints = trial
+            achieved = actual
+        return self._left_only(joints), achieved, _dist(achieved, target)
+
+    def _poses_for(self, tool, in_band_tip):
+        rows = []
+        for pose in self._sampled_poses:
+            tip = pose["tips"][tool]
+            if in_band(tip) != in_band_tip:
+                continue
+            if not in_left_workspace(tip):
+                continue
+            rows.append({"tip": tip, "joints": pose["joints"], "quat": pose["quat"]})
+        return rows
+
+    def _bay_tips(self):
+        tips = []
+        for spec in (self._bays or {}).values():
+            tips.append(spec["seat_tip"])
+            tips.append(spec["approach_tip"])
+        return tips
+
+    def _clear_of_points(self, tip, points, minimum=0.03):
+        for point in points:
+            if point is not None and _dist(tip, point) < minimum:
+                return False
+        track = self._print_track or {}
+        start = track.get("start_tip_m")
+        end = track.get("end_tip_m")
+        if start is not None and end is not None:
+            if dist_to_segment(tip, start, end) < minimum:
+                return False
+        return True
+
+    def _add_world_box(self, object_id, size, center):
+        self._add_oriented_box(object_id, size, center, (0.0, 0.0, 0.0, 1.0))
+
+    def _attach_box(self, arm, object_id, size, offset):
+        """Placeholder part on the gripper frame. Weight 0 is not a mass."""
+        primitive = SolidPrimitive()
+        primitive.type = SolidPrimitive.BOX
+        primitive.dimensions = [float(value) for value in size]
+        pose = Pose()
+        pose.position.x = float(offset[0])
+        pose.position.y = float(offset[1])
+        pose.position.z = float(offset[2])
+        pose.orientation.w = 1.0
+        link = f"{arm}_gripper_frame_link"
+        item = CollisionObject()
+        item.header.frame_id = link
+        item.id = object_id
+        item.primitives = [primitive]
+        item.primitive_poses = [pose]
+        item.operation = CollisionObject.ADD
+        attached = AttachedCollisionObject()
+        attached.link_name = link
+        attached.object = item
+        attached.touch_links = touch_links(arm)
+        attached.weight = 0.0
+        scene = PlanningScene()
+        scene.robot_state.is_diff = True
+        scene.robot_state.attached_collision_objects = [attached]
+        self._apply_scene(scene)
+
+    def _detach_named(self, arm, object_id):
+        link = f"{arm}_gripper_frame_link"
+        item = CollisionObject()
+        item.id = object_id
+        item.operation = CollisionObject.REMOVE
+        attached = AttachedCollisionObject()
+        attached.link_name = link
+        attached.object = item
+        scene = PlanningScene()
+        scene.robot_state.is_diff = True
+        scene.robot_state.attached_collision_objects = [attached]
+        self._apply_scene(scene)
+        self._remove_world_ids([object_id])
+
+    def _clear_workcell(self):
+        attached, _world = self._scene_ids()
+        if COMPONENT_ID in attached:
+            self._detach_named("left", COMPONENT_ID)
+        self._remove_world_ids([FEEDER_ID, COMPONENT_ID, SUPPORT_ID, JIG_ID])
+
+    def _fail_stage(self, name, entry, reason, goals_before, verified=False, metrics=None):
+        return make_stage(
+            name,
+            ok=False,
+            reason=reason,
+            entry_mounted=entry,
+            exit_mounted=self._changer.mounted.get("left"),
+            verified=verified,
+            metrics=metrics,
+            goals=self._loop_goals - goals_before,
+        )
+
+    def _ensure_tool(self, tool):
+        """Mount and verify ``tool``. A swap that does not verify does not finish."""
+        mounted = self._changer.mounted.get("left")
+        if mounted == tool:
+            return bool(self._changer.verify("left", tool))
+        if self._changer.faulted or mounted == "unknown":
+            return False
+        result = execute_swap(
+            self._changer,
+            "left",
+            tool,
+            self._tool_move,
+            self._tool_scene,
+        )
+        return bool(result.get("ok"))
+
+    def _move_settled(self, joints, tool):
+        self._publish(f"pipeline move tool={tool}")
+        self._move_left(joints)
+        self._wait_pred(
+            lambda: (
+                self._near(joints, ARRIVE_JOINT_TOL_RAD)
+                and self._peak_vel("left") <= 0.005
+            ),
+            15.0,
+            lambda: (
+                f"pipeline settle tool={tool} "
+                f"joint_err_rad={self._max_joint_err(joints):.4f} "
+                f"peak_vel_rad_s={self._peak_vel('left'):.4f}"
+            ),
+        )
+        return self._measured_tool_tip("left", tool)
+
+    def _pick_checked(self, rows, limit=8):
+        for row in rows[:limit]:
+            if self._state_is_valid(row["joints"]):
+                return row
+        return None
+
+    def _pick_outside(self, tool, extra_blocked=()):
+        blocked = list(self._bay_tips()) + list(extra_blocked)
+        rows = [
+            row
+            for row in self._poses_for(tool, in_band_tip=False)
+            if all(_dist(row["tip"], tip) >= 0.08 for tip in blocked)
+        ]
+        rows.sort(key=lambda row: float(row["tip"][1]), reverse=True)
+        return self._pick_checked(rows)
+
+    def _pick_carrier_pose(self, blocked):
+        rows = [
+            row
+            for row in self._poses_for("gripper", in_band_tip=True)
+            if self._clear_of_points(row["tip"], blocked)
+        ]
+        chosen = self._pick_checked(rows)
+        if chosen is not None:
+            return chosen
+        track = self._print_track or {}
+        seed = track.get("seed_joints")
+        end = track.get("end_tip_m")
+        if seed is None or end is None:
+            return None
+        offsets = (
+            (0.0, 0.03, 0.0),
+            (0.0, -0.03, 0.0),
+            (0.03, 0.0, 0.0),
+            (-0.03, 0.0, 0.0),
+            (0.02, 0.02, 0.0),
+            (0.0, 0.0, 0.02),
+        )
+        for offset in offsets:
+            target = tuple(float(end[index]) + offset[index] for index in range(3))
+            if not in_band(target) or not self._clear_of_points(target, blocked):
+                continue
+            joints, achieved, residual = self._solve_tip(seed, tool_offset("gripper"), target)
+            if residual > 0.003 or not in_band(achieved):
+                continue
+            if not self._clear_of_points(achieved, blocked):
+                continue
+            if not self._state_is_valid(joints):
+                continue
+            return {"tip": achieved, "joints": joints, "quat": (0.0, 0.0, 0.0, 1.0)}
+        return None
+
+    def _prepare_pipeline(self):
+        """Gripper mounted, print head and iron in their bays. No fixture yet."""
+        if not self._bays or "soldering_iron" not in self._bays:
+            raise RuntimeError("soldering_iron bay is not on the dock")
+        self._clear_workcell()
+        self._changer = ToolChanger(on_event=self._on_tool_event)
+        self._install_initial_scene()
+        self._changer.set_mounted("left", "gripper")
+        self._changer.set_mounted("right", "none")
+        attached, world = self._scene_ids()
+        if object_id("gripper") not in attached:
+            raise RuntimeError(f"pipeline gripper did not attach: {attached}")
+        if object_id("soldering_iron") not in world or object_id("print_head") not in world:
+            raise RuntimeError(f"pipeline dock is missing a tool: {world}")
+        self._approach_errors = []
+        self._seat_errors = []
+        self._print_track = None
+        self._support_tip = None
+        self._pad_tip = None
+        self._pad_joints = None
+        self._pipeline_refusal = None
+        self._functional_report = None
+        self._functional_fault = False
+        self._solder_temp_c = TEMP_NOMINAL_C
+        self._fixtures = {
+            "label": "placeholder",
+            "note": (
+                "Placeholder feeder, component, support tab, and test jig. "
+                "Not measured hardware and not a mass."
+            ),
+        }
+
+    def _stage_print(self, entry, goals_before):
+        if not self._ensure_tool("print_head"):
+            return self._fail_stage("print", entry, "tool_not_verified", goals_before)
+        tracking = self._finish_tool_segment()
+        self._print_track = tracking
+        ok = tracking_ok(tracking)
+        metrics = {
+            "label": "sim-derived",
+            "peak_m": tracking.get("peak_m"),
+            "rms_m": tracking.get("rms_m"),
+            "samples": tracking.get("samples"),
+            "length_m": tracking.get("length_m"),
+            "in_band": bool(tracking.get("in_band")),
+        }
+        return make_stage(
+            "print",
+            ok=ok,
+            reason=None if ok else "print_tracking",
+            entry_mounted=entry,
+            exit_mounted=self._changer.mounted.get("left"),
+            verified=True,
+            metrics=metrics,
+            goals=self._loop_goals - goals_before,
+        )
+
+    def _stage_post(self, entry, goals_before):
+        if not self._ensure_tool("gripper"):
+            return self._fail_stage("post_process", entry, "tool_not_verified", goals_before)
+        pose = self._pick_carrier_pose([])
+        if pose is None:
+            return self._fail_stage("post_process", entry, "no_support_pose", goals_before, verified=True)
+        tip = pose["tip"]
+        center = (float(tip[0]), float(tip[1]), float(tip[2]) - 0.02)
+        self._add_world_box(SUPPORT_ID, (0.012, 0.012, 0.008), center)
+        if not self._state_is_valid(pose["joints"]):
+            self._remove_world_ids([SUPPORT_ID])
+            return self._fail_stage(
+                "post_process", entry, "support_collision", goals_before, verified=True
+            )
+        self._move_settled(pose["joints"], "gripper")
+        self._remove_world_ids([SUPPORT_ID])
+        _attached, world = self._scene_ids()
+        removed = SUPPORT_ID not in world
+        self._support_tip = tip
+        self._fixtures["support_m"] = [round(float(value), 6) for value in center]
+        return make_stage(
+            "post_process",
+            ok=removed,
+            reason=None if removed else "support_still_present",
+            entry_mounted=entry,
+            exit_mounted=self._changer.mounted.get("left"),
+            verified=True,
+            metrics={"support_removed": removed, "support_id": SUPPORT_ID},
+            goals=self._loop_goals - goals_before,
+        )
+
+    def _place_component_near(self, pad_tip):
+        """World box at the pad, or the nearest shift that does not hit the arm."""
+        shifts = (
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, -0.02),
+            (0.02, 0.0, 0.0),
+            (0.0, 0.02, 0.0),
+            (-0.02, 0.0, 0.0),
+        )
+        size = (0.008, 0.008, 0.008)
+        for shift in shifts:
+            center = tuple(float(pad_tip[index]) + shift[index] for index in range(3))
+            self._add_world_box(COMPONENT_ID, size, center)
+            if self._valid(self._pos):
+                return center
+            self._remove_world_ids([COMPONENT_ID])
+        return None
+
+    def _stage_assemble(self, entry, goals_before):
+        if self._changer.mounted.get("left") != "gripper" or not self._changer.verify("left", "gripper"):
+            return self._fail_stage("assemble", entry, "tool_not_verified", goals_before)
+        feeder = self._pick_outside("gripper")
+        if feeder is None:
+            return self._fail_stage("assemble", entry, "no_feeder_pose", goals_before, verified=True)
+        tip = feeder["tip"]
+        feeder_center = (float(tip[0]), float(tip[1]), float(tip[2]) - 0.025)
+        component_at_feeder = (float(tip[0]), float(tip[1]), float(tip[2]) - 0.014)
+        self._add_world_box(FEEDER_ID, (0.04, 0.03, 0.008), feeder_center)
+        self._add_world_box(COMPONENT_ID, (0.008, 0.008, 0.008), component_at_feeder)
+        if not self._state_is_valid(feeder["joints"]):
+            self._remove_world_ids([FEEDER_ID, COMPONENT_ID])
+            return self._fail_stage("assemble", entry, "feeder_collision", goals_before, verified=True)
+        self._move_settled(feeder["joints"], "gripper")
+        self._remove_world_ids([COMPONENT_ID])
+        self._attach_box("left", COMPONENT_ID, (0.008, 0.008, 0.008), (0.0, 0.0, 0.010))
+        self._remove_world_ids([FEEDER_ID])
+        blocked = [tip]
+        if self._support_tip is not None:
+            blocked.append(self._support_tip)
+        pad = self._pick_carrier_pose(blocked)
+        if pad is None:
+            return self._fail_stage("assemble", entry, "no_pad_pose", goals_before, verified=True)
+        if not self._state_is_valid(pad["joints"]):
+            return self._fail_stage("assemble", entry, "pad_collision", goals_before, verified=True)
+        measured = self._move_settled(pad["joints"], "gripper")
+        error = _dist(measured, pad["tip"])
+        self._detach_named("left", COMPONENT_ID)
+        raised = (float(pad["tip"][0]), float(pad["tip"][1]), float(pad["tip"][2]) + 0.02)
+        joints, _achieved, residual = self._solve_tip(
+            pad["joints"], tool_offset("gripper"), raised
+        )
+        if residual <= 0.004 and self._state_is_valid(joints):
+            self._move_settled(joints, "gripper")
+        center = self._place_component_near(pad["tip"])
+        self._pad_tip = pad["tip"]
+        self._pad_joints = pad["joints"]
+        self._fixtures["feeder_m"] = [round(float(value), 6) for value in feeder_center]
+        self._fixtures["pad_m"] = [round(float(value), 6) for value in pad["tip"]]
+        if center is not None:
+            self._fixtures["component_m"] = [round(float(value), 6) for value in center]
+        ok = placement_ok(error) and center is not None
+        reason = None
+        if center is None:
+            reason = "component_collision"
+        elif not placement_ok(error):
+            reason = "placement_error"
+        _attached, world = self._scene_ids()
+        placed = COMPONENT_ID in world and COMPONENT_ID not in _attached
+        if ok and not placed:
+            ok = False
+            reason = "component_not_in_world"
+        return make_stage(
+            "assemble",
+            ok=ok,
+            reason=reason,
+            entry_mounted=entry,
+            exit_mounted=self._changer.mounted.get("left"),
+            verified=True,
+            metrics={
+                "label": "sim-derived",
+                "placement_error_m": error,
+                "budget_m": PIPELINE_PLACEMENT_BUDGET_M,
+                "component_in_world": placed,
+            },
+            goals=self._loop_goals - goals_before,
+        )
+
+    def _refuse_solder_pad(self, temp, reason):
+        """Hold still. The pad goal is not sent."""
+        start = self._arm_joint_positions()
+        goals = self._loop_goals
+        tip = self._measured_tool_tip("left", "soldering_iron")
+        distance = None if self._pad_tip is None else _dist(tip, self._pad_tip)
+        distance_text = "na" if distance is None else f"{distance:.4f}"
+        if self._pipeline_check == "V":
+            self._publish(
+                "V gate "
+                f"stage=solder reason={reason} temp_c={float(temp):.3f} "
+                f"in_band=false pad_distance_m={distance_text}"
+            )
+        self._spin(1.2)
+        span = joint_span_rad(start, self._arm_joint_positions())
+        self._pipeline_refusal = {
+            "refused": True,
+            "goals": self._loop_goals - goals,
+            "joint_span_rad": span,
+            "pad_moved": False,
+            "pad_distance_m": distance,
+            "temperature_c": float(temp),
+            "in_band": False,
+        }
+
+    def _stage_solder(self, entry, goals_before, fault):
+        if not self._ensure_tool("soldering_iron"):
+            return self._fail_stage("solder", entry, "tool_not_verified", goals_before)
+        if self._pad_tip is None or self._pad_joints is None:
+            return self._fail_stage("solder", entry, "no_solder_pad", goals_before, verified=True)
+        self._solder_temp_c = TEMP_FAULT_C if fault == FAULT_SOLDER_TEMP else TEMP_NOMINAL_C
+        temp = self._read_solder_temp()
+        reason = solder_refusal(temp, fault)
+        if reason:
+            self._refuse_solder_pad(temp, reason)
+            return self._fail_stage(
+                "solder",
+                entry,
+                reason,
+                goals_before,
+                verified=True,
+                metrics={
+                    "label": "simulated",
+                    "temperature_c": float(temp),
+                    "in_band": False,
+                    "pad_moved": False,
+                    "heater_physics": False,
+                },
+            )
+        joints, achieved, residual = self._solve_tip(
+            self._pad_joints,
+            tool_offset("soldering_iron"),
+            self._pad_tip,
+            steps=40,
+            done_m=0.0004,
+            improve_m=0.0001,
+        )
+        if residual > 0.0005:
+            return self._fail_stage(
+                "solder", entry, "solder_unreachable", goals_before, verified=True
+            )
+        aside = False
+        if not self._state_is_valid(joints):
+            self._remove_world_ids([COMPONENT_ID])
+            aside = True
+            self._component_aside = True
+            if not self._state_is_valid(joints):
+                return self._fail_stage(
+                    "solder", entry, "solder_collision", goals_before, verified=True
+                )
+        measured = self._move_settled(joints, "soldering_iron")
+        error = _dist(measured, self._pad_tip)
+        self._spin(SOLDER_DWELL_S)
+        self._publish(f"pipeline solder dwell_s={SOLDER_DWELL_S:.1f}")
+        self._pipeline_refusal = {
+            "refused": False,
+            "goals": 0,
+            "joint_span_rad": None,
+            "pad_moved": True,
+            "pad_distance_m": error,
+            "temperature_c": float(temp),
+            "in_band": True,
+        }
+        ok = solder_pad_ok(error)
+        return make_stage(
+            "solder",
+            ok=ok,
+            reason=None if ok else "solder_pad_error",
+            entry_mounted=entry,
+            exit_mounted=self._changer.mounted.get("left"),
+            verified=True,
+            metrics={
+                "label": "sim-derived",
+                "pad_error_m": error,
+                "budget_m": PIPELINE_SOLDER_BUDGET_M,
+                "temperature_c": float(temp),
+                "in_band": True,
+                "dwell_s": SOLDER_DWELL_S,
+                "heater_physics": False,
+                "achieved_tip_m": [round(float(value), 6) for value in achieved],
+                "component_held_aside": aside,
+            },
+            goals=self._loop_goals - goals_before,
+        )
+
+    def _stage_functional(self, entry, goals_before, fault):
+        if self._changer.mounted.get("left") != "soldering_iron":
+            return self._fail_stage("functional_test", entry, "tool_not_verified", goals_before)
+        if not self._changer.verify("left", "soldering_iron"):
+            return self._fail_stage("functional_test", entry, "tool_not_verified", goals_before)
+        jig = self._pick_outside("soldering_iron", extra_blocked=self._feeder_block())
+        if jig is None:
+            return self._fail_stage(
+                "functional_test", entry, "no_test_jig_pose", goals_before, verified=True
+            )
+        tip = jig["tip"]
+        center = (float(tip[0]), float(tip[1]), float(tip[2]) - 0.02)
+        bare_ok = self._state_is_valid(jig["joints"])
+        self._add_world_box(JIG_ID, (0.03, 0.03, 0.01), center)
+        moved = False
+        if self._state_is_valid(jig["joints"]):
+            self._move_settled(jig["joints"], "soldering_iron")
+            moved = True
+        else:
+            self._remove_world_ids([JIG_ID])
+            if not bare_ok:
+                return self._fail_stage(
+                    "functional_test", entry, "jig_collision", goals_before, verified=True
+                )
+            self._move_settled(jig["joints"], "soldering_iron")
+            moved = True
+            self._add_world_box(JIG_ID, (0.03, 0.03, 0.01), center)
+            if not self._valid(self._pos):
+                self._remove_world_ids([JIG_ID])
+                return self._fail_stage(
+                    "functional_test", entry, "jig_collision", goals_before, verified=True
+                )
+        self._fixtures["test_jig_m"] = [round(float(value), 6) for value in center]
+        if self._component_aside:
+            center = self._place_component_near(self._pad_tip)
+            if center is not None:
+                self._fixtures["component_m"] = [round(float(value), 6) for value in center]
+        self._functional_fault = fault == FAULT_FUNCTIONAL
+        text = self._query_functional_test()
+        ok, fields = functional_verdict(text)
+        if self._functional_fault:
+            ok = False
+        self._functional_report = {
+            "label": "simulated",
+            "heater_physics": False,
+            "pass": bool(ok),
+            "topic": FUNCTIONAL_RESULT_TOPIC,
+            "trigger_topic": FUNCTIONAL_TRIGGER_TOPIC,
+            "fields": {key: value for key, value in fields.items() if key != "raw"},
+            "probe_moved": moved,
+        }
+        return make_stage(
+            "functional_test",
+            ok=ok,
+            reason=None if ok else (fields.get("reason") or "functional_test_failed"),
+            entry_mounted=entry,
+            exit_mounted=self._changer.mounted.get("left"),
+            verified=True,
+            metrics=self._functional_report,
+            goals=self._loop_goals - goals_before,
+        )
+
+    def _feeder_block(self):
+        feeder = (self._fixtures or {}).get("feeder_m")
+        if not feeder:
+            return []
+        return [tuple(feeder)]
+
+    def _pipeline_stage(self, name, fault):
+        entry = self._changer.mounted.get("left")
+        goals_before = self._loop_goals
+        self._publish(
+            f"pipeline stage entry name={name} check={self._pipeline_check} "
+            f"mounted={entry} required={STAGE_TOOLS[name]}"
+        )
+        if name == "print":
+            record = self._stage_print(entry, goals_before)
+        elif name == "post_process":
+            record = self._stage_post(entry, goals_before)
+        elif name == "assemble":
+            record = self._stage_assemble(entry, goals_before)
+        elif name == "solder":
+            record = self._stage_solder(entry, goals_before, fault)
+        elif name == "functional_test":
+            record = self._stage_functional(entry, goals_before, fault)
+        else:
+            raise RuntimeError(f"unknown pipeline stage {name}")
+        self._publish(
+            f"pipeline stage exit name={name} pass={'true' if record['ok'] else 'false'} "
+            f"mounted={record['exit_mounted']} verified={'true' if record['tool_verified'] else 'false'} "
+            f"reason={record.get('reason') or 'none'}"
+        )
+        return record
+
+    def _run_pipeline(self, check, fault):
+        """Checks U and V. One job, one report, one manifest, one MCAP bag."""
+        report_dir = self._tool_dir(check.lower())
+        self._pipeline_check = check
+        self._component_aside = False
+        try:
+            self._prepare_pipeline()
+            self._loop_goals = 0
+            self._count_loop_goals = True
+            self._activate_arm("left")
+            self._start_loop_bag(
+                report_dir,
+                extra_topics=(
+                    SEAT_TOPIC,
+                    TEMP_TOPIC,
+                    FUNCTIONAL_TRIGGER_TOPIC,
+                    FUNCTIONAL_RESULT_TOPIC,
+                ),
+            )
+            started = time.monotonic()
+
+            def perform(name):
+                stamp = time.monotonic()
+                record = self._pipeline_stage(name, fault)
+                record["wall_s"] = round(time.monotonic() - stamp, 3)
+                return record
+
+            result = run_pipeline(perform, fault=fault)
+            result["functional_test"] = self._functional_report
+            result["events"] = self._changer.events()
+            refusal = self._pipeline_refusal or {}
+            mounted = {
+                "left": self._changer.mounted.get("left"),
+                "right": self._changer.mounted.get("right"),
+            }
+            document = build_pipeline_report(
+                check,
+                result,
+                mounted,
+                self._fixtures,
+                self._loop_goals,
+                refusal,
+                self._dock_document(),
+            )
+            document["wall_s"] = round(time.monotonic() - started, 3)
+            self._write_json(self._tool_report_path, document)
+            manifest = build_pipeline_manifest(
+                read_commit(REPO),
+                "pass" if result["pass"] else "fail",
+                self._loop_bag_dir,
+                check,
+                result,
+                self._fixtures,
+                self._dock_document(),
+            )
+            self._write_json(os.path.join(report_dir, "manifest.json"), manifest)
+            self._stop_loop_bag()
+            prefix = "U done" if check == "U" else "V halted"
+            walls = " ".join(
+                f"{item['name']}_s={item.get('wall_s')}" for item in result["stages"]
+            )
+            span = refusal.get("joint_span_rad")
+            span_text = "na" if span is None else f"{float(span):.6f}"
+            not_run = ",".join(result["not_run"]) or "none"
+            self._publish(
+                f"{prefix} pass={'true' if result['pass'] else 'false'} "
+                f"status={result['status']} "
+                f"failing_stage={result.get('failing_stage') or 'none'} "
+                f"reason={result.get('reason') or 'none'} "
+                f"stages={len(result['stages'])} not_run={not_run} "
+                f"goals={self._loop_goals} refusal_goals={int(refusal.get('goals') or 0)} "
+                f"joint_span_rad={span_text} pad_moved={'true' if refusal.get('pad_moved') else 'false'} "
+                f"{walls} report={self._tool_report_path}"
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            report_path = self._tool_report_path
+            if report_path and not os.path.isfile(report_path):
+                self._write_json(
+                    report_path,
+                    {
+                        "pass": False,
+                        "status": "error",
+                        "check": check,
+                        "fault": None,
+                        "failing_stage": None,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                        "camera_inspection": False,
+                        "check_kind": "simulated_geometric_check",
+                        "tolerance": {"label": "sim-derived"},
+                    },
+                )
+            self._stop_loop_bag()
+            prefix = "U done" if check == "U" else "V halted"
+            self._publish(
+                f"{prefix} pass=false status=error failing_stage=none "
+                f"reason={type(exc).__name__} stages=0 not_run=none goals={self._loop_goals} "
+                f"refusal_goals=0 joint_span_rad=na pad_moved=false report={report_path}"
+            )
+            self._publish(f"pipeline error {type(exc).__name__}: {exc}")
+        finally:
+            self._count_loop_goals = False
+            self._stop_loop_bag()
+
     def run(self):
         self._wait_ready()
         self._publish("ready")
@@ -3627,6 +4489,10 @@ class FakePrintHead(Node):
                 self._run_tool_fault()
             elif command == "start_t_follow":
                 self._run_tool_fault_follow()
+            elif command == "start_u":
+                self._run_pipeline("U", fault=None)
+            elif command == "start_v":
+                self._run_pipeline("V", fault=FAULT_SOLDER_TEMP)
 
 
 def main(args=None):

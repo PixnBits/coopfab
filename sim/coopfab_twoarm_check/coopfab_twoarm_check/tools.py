@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Placeholder tool dock and the left-arm tool-changer state machine.
 
-The two tools are labelled placeholders. Their TCP offsets and boxes are
+The tools are labelled placeholders. Their TCP offsets and boxes are
 not measured hardware, and this module does not invent a mass or edit an
 upstream link inertial. The dock rack is a planning-scene box outside the
-shared print band.
+shared print band. ``soldering_iron`` is a third placeholder on its own
+pad so the gripper and print-head rack is not resized.
 
 Motion stays behind the callbacks in ``execute_swap`` and ``execute_task``.
 A refused task returns before ``move`` is called.
@@ -29,7 +30,8 @@ PLACEHOLDER_NOTE = (
 
 # Metres, in gripper_frame. gripper matches the existing nozzle placeholder
 # (urdf nozzle_tcp_joint z = 0.01). print_head is a longer placeholder on
-# the same axis so the two TCP offsets are distinct.
+# the same axis. soldering_iron sits between them so the three TCP offsets
+# and the three boxes are distinct. None of these is a measured tool.
 TOOLS = {
     "gripper": {
         "label": "placeholder",
@@ -41,6 +43,12 @@ TOOLS = {
         "label": "placeholder",
         "tcp_offset_m": (0.0, 0.0, 0.030),
         "box_m": (0.010, 0.010, 0.028),
+        "note": PLACEHOLDER_NOTE,
+    },
+    "soldering_iron": {
+        "label": "placeholder",
+        "tcp_offset_m": (0.0, 0.0, 0.020),
+        "box_m": (0.006, 0.006, 0.022),
         "note": PLACEHOLDER_NOTE,
     },
 }
@@ -246,6 +254,25 @@ def rank_bay_pairs(gripper_rows, print_rows, left_tip=None, right_tip=None, limi
             ranked.append((score, gripper, print_head))
     ranked.sort(key=lambda item: item[0], reverse=True)
     return [(gripper, print_head) for _score, gripper, print_head in ranked[:limit]]
+
+
+def rank_extra_seats(rows, occupied_tips, left_tip=None, right_tip=None, limit=8):
+    """Seats clear of the tools already on the rack and of both current tips."""
+    ranked = []
+    for row in rows:
+        tip = row["tip"]
+        if any(dist3(tip, other) < MIN_BAY_SEPARATION_M for other in occupied_tips):
+            continue
+        if left_tip is not None and dist3(tip, left_tip) < 0.05:
+            continue
+        if right_tip is not None and dist3(tip, right_tip) < 0.05:
+            continue
+        separation = min(dist3(tip, other) for other in occupied_tips) if occupied_tips else 0.1
+        strict = float(tip[1]) <= DOCK_Y_MAX
+        score = (1 if strict else 0, min(separation, 0.12), -float(tip[1]))
+        ranked.append((score, row))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [row for _score, row in ranked[:limit]]
 
 
 def sequence_counts(steps, events):

@@ -44,6 +44,18 @@ class ToolDefinitionTest(unittest.TestCase):
         self.assertEqual(object_id("gripper"), "tool_gripper")
         self.assertEqual(object_id("print_head"), "tool_print_head")
 
+    def test_soldering_iron_is_a_distinct_placeholder(self):
+        iron = TOOLS["soldering_iron"]
+        self.assertEqual(iron["label"], "placeholder")
+        self.assertEqual(tool_offset("soldering_iron"), (0.0, 0.0, 0.020))
+        self.assertNotEqual(iron["tcp_offset_m"], TOOLS["gripper"]["tcp_offset_m"])
+        self.assertNotEqual(iron["tcp_offset_m"], TOOLS["print_head"]["tcp_offset_m"])
+        self.assertNotEqual(iron["box_m"], TOOLS["gripper"]["box_m"])
+        self.assertNotEqual(iron["box_m"], TOOLS["print_head"]["box_m"])
+        self.assertIn("not an edit of an upstream link inertial", iron["note"])
+        self.assertNotIn("mass", iron)
+        self.assertEqual(object_id("soldering_iron"), "tool_soldering_iron")
+
     def test_tip_offset_follows_the_gripper_frame(self):
         origin = (1.0, 2.0, 3.0)
         identity = (0.0, 0.0, 0.0, 1.0)
