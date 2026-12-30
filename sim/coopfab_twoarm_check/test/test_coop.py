@@ -133,6 +133,16 @@ class LockTest(unittest.TestCase):
         lock.observe(True, False)
         self.assertEqual(len(lock.violations), 1)
 
+    def test_paired_mode_approves_both_arms_until_it_clears(self):
+        lock = ZoneLock()
+        self.assertFalse(lock.paired)
+        lock.paired = True
+        lock.observe(True, True)
+        self.assertEqual(lock.violations, [])
+        lock.paired = False
+        lock.observe(True, True)
+        self.assertEqual(lock.violations, ["both_in_band"])
+
 
 class SchedulerTest(unittest.TestCase):
     def test_reassign_keeps_reachable_cells_and_fails_the_rest(self):

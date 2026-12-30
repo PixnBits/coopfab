@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Launch test for the headless Gazebo dual SO-101 bringup.
 
-Checks F-N run against launch/headless_gz.launch.py, not the mock launch.
+Checks F-Q run against launch/headless_gz.launch.py, not the mock launch.
 A-E stay in test_twoarm.py.
 
 Check G's Cartesian tolerance is a budget measured on this sim (Gazebo
@@ -45,6 +45,13 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
 from coopfab_twoarm_check.coop import CLEARANCE_THRESHOLD_M, GATE_LABEL, NO_MOTION_JOINT_SPAN_RAD
+from coopfab_twoarm_check.overhang import (
+    OVERHANG_CLEARANCE_GATE_M,
+    OVERHANG_TRACK_PEAK_BUDGET_M,
+    OVERHANG_TRACK_RMS_BUDGET_M,
+    SUPPORT_HOLD_TOLERANCE_M,
+    VERTICAL_SEPARATION_MIN_M,
+)
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
     COMMAND_TOPIC,
@@ -507,10 +514,14 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self._check_i_loop()
         self._check_j_reject()
         self._check_k_fault()
-        # N before L and M: M leaves the right trajectory controller inactive.
+        # N before L. Q before M: M leaves the right trajectory controller
+        # inactive. O reactivates it. P deactivates it again and is last.
         self._check_n_intrusion()
         self._check_l_cooperative()
+        self._check_q_refuse()
         self._check_m_reassign()
+        self._check_o_overhang()
+        self._check_p_support_loss()
 
     def _check_f_gazebo_hardware_and_joints(self):
         self._spin_until(
@@ -1278,4 +1289,232 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             f"threshold_m={CLEARANCE_THRESHOLD_M:.6f} "
             f"reassigned={len(reassigned)} failed={len(failed)} "
             f"safe_stop_in_band=true {line}",
+        )
+
+    def _check_q_refuse(self):
+        # goals stays 0 because the refusal sends no trajectory. The proof is
+        # the joint span on this subscription and in the bag.
+        before = len(self._status)
+        self._joints.start_span(ARM_JOINT_NAMES)
+        self._publish_command("start_q")
+        line = self._wait_status("Q refused", 180.0)
+        live_span = self._joints.span_rad()
+        live_complete = self._joints._span_complete
+        self._joints.stop_span()
+        fields = _fields(line)
+        self.assertEqual(fields.get("arm"), "left", line)
+        self.assertEqual(fields.get("reason"), "overhang_without_support", line)
+        self.assertEqual(fields.get("support_in_position"), "false", line)
+        self.assertEqual(fields.get("goals"), "0", line)
+        self.assertGreater(float(fields["dist_m"]), SUPPORT_HOLD_TOLERANCE_M, line)
+        support = (float(fields["x"]), float(fields["y"]), float(fields["z"]))
+        self.assertTrue(in_band(support), f"support pose {support} is outside the band")
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertEqual(document.get("check"), "Q")
+        self.assertEqual(document.get("status"), "refused")
+        self.assertIs(document.get("refused"), True)
+        self.assertIs(document.get("support_in_position"), False)
+        self.assertEqual(document.get("goals_sent"), 0)
+        self.assertEqual(document.get("no_motion_label"), GATE_LABEL)
+        report_span = document.get("joint_span_rad")
+        self.assertIsNotNone(report_span, document)
+        self.assertLessEqual(float(report_span), NO_MOTION_JOINT_SPAN_RAD, document)
+        window = self._status_since(before)
+        self.assertTrue(
+            any(text.startswith("paired refuse ") and "reason=overhang_without_support" in text for text in window),
+            window,
+        )
+        self.assertFalse(
+            any(
+                text.startswith("coop approach ")
+                or text.startswith("overhang base_printed ")
+                or text.startswith("overhang support_pose ")
+                or text.startswith("paired grant ")
+                or text.startswith("trace_begin ")
+                or text.startswith("jacobian execute ")
+                for text in window
+            ),
+            window,
+        )
+        bag_dir = os.path.join(os.path.dirname(report_path), "bag")
+        bag_span, bag_count, bag_complete = self._assert_no_motion(bag_dir, live_span, "Q")
+        manifest_path = os.path.join(os.path.dirname(report_path), "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertEqual(manifest.get("result"), "pass")
+        self.assertEqual(manifest.get("executed_path"), "none")
+        self.assertNotIn("slicer", manifest)
+        overhang = manifest.get("overhang") or {}
+        self.assertEqual(overhang.get("style"), "base_plus_cantilever")
+        self.assertEqual((overhang.get("support_tip") or {}).get("frame"), "right_nozzle_tcp")
+        _write_log(
+            "check_q.log",
+            "Check Q: pass "
+            f"live_span_rad={live_span:.6f} live_samples={live_complete} "
+            f"bag_span_rad={bag_span:.6f} bag_joint_states={bag_count} "
+            f"bag_complete={bag_complete} report_span_rad={float(report_span):.6f} "
+            f"dist_m={fields.get('dist_m')} goals={fields.get('goals')} {line}",
+        )
+
+    def _assert_overhang_clearance(self, document):
+        clearance = document.get("clearance") or {}
+        self.assertEqual(clearance.get("label"), GATE_LABEL)
+        self.assertEqual(clearance.get("scope"), "tip_to_tip")
+        self.assertEqual(clearance.get("pair"), "left_nozzle_tcp_to_right_nozzle_tcp")
+        self.assertEqual(clearance.get("planning_collision"), "moveit_full_arm")
+        self.assertGreater(clearance.get("samples") or 0, 0, document)
+        minimum = clearance.get("minimum_m")
+        self.assertIsNotNone(minimum, document)
+        self.assertGreater(
+            float(minimum),
+            OVERHANG_CLEARANCE_GATE_M,
+            f"tip clearance {minimum} m is not above {OVERHANG_CLEARANCE_GATE_M} m",
+        )
+        return float(minimum)
+
+    def _assert_overhang_manifest(self, report_path, result):
+        self._assert_loop_manifest(report_path, result)
+        manifest_path = os.path.join(os.path.dirname(report_path), "manifest.json")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertEqual(manifest.get("executed_path"), "overhang_generator")
+        overhang = manifest.get("overhang") or {}
+        self.assertEqual(overhang.get("style"), "base_plus_cantilever")
+        self.assertEqual(overhang.get("clearance_scope"), "tip_to_tip")
+        self.assertEqual(overhang.get("planning_collision"), "moveit_full_arm")
+        tip = overhang.get("support_tip") or {}
+        self.assertEqual(tip.get("frame"), "right_nozzle_tcp")
+        self.assertEqual(tip.get("offset_m"), [0.0, 0.0, 0.01])
+        return manifest
+
+    def _check_o_overhang(self):
+        before = len(self._status)
+        self._publish_command("start_o")
+        line = self._wait_status("O done", 600.0)
+        fields = _fields(line)
+        self.assertEqual(fields.get("pass"), "true", line)
+        self.assertEqual(fields.get("status"), "completed", line)
+        self.assertEqual(fields.get("unapproved"), "0", line)
+        self.assertGreater(int(fields.get("goals", "0")), 0, line)
+        self.assertGreaterEqual(int(fields.get("grants", "0")), 1, line)
+        self.assertGreaterEqual(int(fields.get("ready", "0")), 1, line)
+        self.assertGreaterEqual(int(fields.get("releases", "0")), 1, line)
+        report_path = fields["report"]
+        document = self._assert_geometric_report(report_path, passed=True, fault=None)
+        self.assertEqual(document.get("check"), "O")
+        self.assertEqual(document.get("status"), "completed")
+        self.assertIs(document.get("base_printed"), True, document)
+        self.assertIs(document.get("support_settled"), True, document)
+        self.assertGreaterEqual(document.get("base_points") or 0, 2, document)
+        separation = document.get("vertical_separation_m")
+        self.assertIsNotNone(separation, document)
+        self.assertGreaterEqual(float(separation), VERTICAL_SEPARATION_MIN_M, document)
+        tracking = document.get("overhang_tracking") or {}
+        self.assertIs(tracking.get("pass"), True, tracking)
+        self.assertLessEqual(float(tracking["peak_m"]), OVERHANG_TRACK_PEAK_BUDGET_M, tracking)
+        self.assertLessEqual(float(tracking["rms_m"]), OVERHANG_TRACK_RMS_BUDGET_M, tracking)
+        hold = document.get("support_hold") or {}
+        self.assertIs(hold.get("pass"), True, hold)
+        self.assertLessEqual(float(hold["peak_m"]), SUPPORT_HOLD_TOLERANCE_M, hold)
+        self.assertLessEqual(float(hold["rms_m"]), SUPPORT_HOLD_TOLERANCE_M, hold)
+        self.assertEqual(document.get("unapproved_simultaneous_band_entries"), 0)
+        self.assertEqual(document.get("zone_lock", {}).get("violation_count"), 0)
+        paired = document.get("paired_mode") or {}
+        self.assertGreaterEqual(paired.get("grants") or 0, 1, paired)
+        self.assertGreaterEqual(paired.get("support_ready_checks") or 0, 1, paired)
+        self.assertGreaterEqual(paired.get("releases") or 0, 1, paired)
+        minimum = self._assert_overhang_clearance(document)
+        self._assert_overhang_manifest(report_path, "pass")
+        self._assert_loop_bag(os.path.dirname(report_path))
+        window = self._status_since(before)
+        self.assertTrue(any(text.startswith("overhang base_printed ") for text in window), window[-20:])
+        self.assertTrue(any(text.startswith("paired support_ready ") for text in window), window[-20:])
+        self.assertTrue(any(text.startswith("paired grant ") for text in window), window[-20:])
+        self.assertTrue(any(text.startswith("paired release ") for text in window), window[-20:])
+        _write_log(
+            "check_o.log",
+            "Check O: pass "
+            f"peak_m={tracking.get('peak_m')} rms_m={tracking.get('rms_m')} "
+            f"budget_peak_m={OVERHANG_TRACK_PEAK_BUDGET_M} budget_rms_m={OVERHANG_TRACK_RMS_BUDGET_M} "
+            f"hold_peak_m={hold.get('peak_m')} hold_rms_m={hold.get('rms_m')} "
+            f"hold_budget_m={SUPPORT_HOLD_TOLERANCE_M} "
+            f"clearance_m={minimum:.6f} gate_m={OVERHANG_CLEARANCE_GATE_M} scope=tip_to_tip "
+            f"separation_m={separation} "
+            f"grants={paired.get('grants')} ready={paired.get('support_ready_checks')} "
+            f"releases={paired.get('releases')} unapproved=0 {line}",
+        )
+
+    def _check_p_support_loss(self):
+        before = len(self._status)
+        self._publish_command("start_p")
+        started = self._wait_status("P motion started", 600.0)
+        fields = _fields(started)
+        moving = fields["moving"]
+        watch = fields["fault_watch"]
+        self.assertEqual(moving, "left", started)
+        self.assertEqual(watch, "right_joint_trajectory_controller", started)
+        at_inject = self._fk_point(moving)
+        self.assertTrue(in_band(at_inject), f"left nozzle {at_inject} was outside the band at the fault")
+        switched = self._switch_controllers(deactivate=[watch], activate=[])
+        self.assertTrue(switched.ok, f"failed to deactivate {watch}: {switched.message}")
+
+        def _stopped():
+            return self._peak_vel(moving) <= VEL_STOP_RAD_S
+
+        quiet_since = None
+        deadline = time.monotonic() + STOP_TIMEOUT_S
+        while time.monotonic() < deadline:
+            self._spin_once()
+            if _stopped():
+                if quiet_since is None:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= 0.2:
+                    break
+            else:
+                quiet_since = None
+        peak_after = self._peak_vel(moving)
+        self.assertIsNotNone(
+            quiet_since,
+            f"{moving} arm velocity did not decay after deactivating {watch}: peak={peak_after:.4f}",
+        )
+        settled = self._fk_point(moving)
+        travel = _dist(at_inject, settled)
+        self.assertLess(travel, 0.025, f"{moving} arm travelled {travel:.4f} m after the fault")
+        self.assertLessEqual(peak_after, VEL_STOP_RAD_S)
+        done_stop = self._wait_status("P stopped", 30.0)
+        self.assertIn(moving, done_stop)
+        line = self._wait_status("P done", 600.0)
+        done = _fields(line)
+        self.assertEqual(done.get("pass"), "false", line)
+        self.assertEqual(done.get("status"), "interrupted", line)
+        self.assertEqual(done.get("fault"), "right_arm_controller_deactivated", line)
+        self.assertEqual(done.get("unapproved"), "0", line)
+        report_path = done["report"]
+        document = self._assert_geometric_report(
+            report_path,
+            passed=False,
+            fault="right_arm_controller_deactivated",
+        )
+        self.assertEqual(document.get("check"), "P")
+        self.assertEqual(document.get("status"), "interrupted")
+        self.assertIn("support_lost", document.get("reason") or "", document)
+        self.assertEqual(document.get("unapproved_simultaneous_band_entries"), 0)
+        paired = document.get("paired_mode") or {}
+        self.assertGreaterEqual(paired.get("grants") or 0, 1, paired)
+        safe = document.get("safe_stop") or {}
+        self.assertEqual(safe.get("arm"), "left", safe)
+        self.assertIs(safe.get("in_band"), True, safe)
+        self._assert_overhang_manifest(report_path, "fail")
+        self._assert_loop_bag(os.path.dirname(report_path))
+        window = self._status_since(before)
+        self.assertTrue(any(text.startswith("paired grant ") for text in window), window[-20:])
+        self.assertTrue(any(text.startswith("paired release ") for text in window), window[-20:])
+        _write_log(
+            "check_p.log",
+            "Check P: pass "
+            f"travel_m={travel:.4f} post_stop_vel_rad_s={peak_after:.4f} "
+            f"fault=right_arm_controller_deactivated status=interrupted "
+            f"safe_stop_arm=left safe_stop_in_band=true "
+            f"grants={paired.get('grants')} unapproved=0 {line}",
         )

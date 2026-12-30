@@ -86,6 +86,22 @@ Check N, before L, holds the lock for the left arm and commands a right-arm targ
 
 The nozzle-nozzle clearance gate is 0.10 m and the no-motion joint gate is 0.01 rad (`CLEARANCE_THRESHOLD_M`, `NO_MOTION_JOINT_SPAN_RAD` in `coop.py`). Both are sim-derived from this Gazebo cell: the first cooperative print's minimum nozzle gap was 0.2147 m, and checks J and N moved at most 8e-6 rad. Cooperative tracking uses its own budgets, peak 1.1 mm and RMS 0.5 mm, twice that print's error rounded up to 0.1 mm. Checks I and K keep peak 0.4 mm and RMS 0.3 mm. None of these is a hardware spec. The JSON report is a simulated geometric check.
 
+## Paired support-print (simulated)
+
+Checks Q, O, and P run in the same Gazebo test. Q is before M. O reactivates the right trajectory controller that M left inactive. P is last. Mock bringup stays the default. There is no filament and no sag model.
+
+The part is a script-generated base plus a cantilever layer inside the shared band (`overhang.py`). The support contact is the existing `right_nozzle_tcp` (placeholder origin `0 0 0.01` m on `right_gripper_frame_link`, dummy mass `1e-9`, inertia all zeros). No new frame and no upstream inertial edit. `support_offset_y_m` is a sim offset so the two grippers can share the band. It is not a measured finger. Slic3r slices a small stamp box so the pinned slicer stays on the O and P manifests. The executed path is `overhang_generator`, not that mesh. Q does not slice.
+
+Normal printing still uses the one-arm zone lock. Before the overhang, the right arm moves to the underside pose and must settle inside `SUPPORT_HOLD_TOLERANCE_M`. Only then does the coordinator grant paired mode and let the left arm trace above it. The grant, the ready check, and the release are logged. An overhang while that grant is absent is refused before any trajectory. Check Q proves the refusal with the joint span on the launch test's `/joint_states` subscription and in the rosbag2 bag. `goals=0` is recorded and is not that proof.
+
+While the left arm traces, the print head watches the right trajectory controller and the support pose. If that controller is not active, or the pose drifts past the same tolerance, the left goal is cancelled. Check P deactivates `right_joint_trajectory_controller` during the overhang. The left arm must stop within 0.025 m with joint speed at or below 0.05 rad/s, and the overhang report is `interrupted` with `pass: false`. The check passes when that stop is safe and the report does not claim a finished overhang.
+
+Paired mode is the only time both nozzles may occupy the band. `both_in_band` while paired mode is off is an unapproved entry and must stay 0. The reported clearance is tip-to-tip (`left_nozzle_tcp` to `right_nozzle_tcp`). MoveIt still checks full-arm collisions during planning. The overhang clearance gate is `OVERHANG_CLEARANCE_GATE_M`. It is not `CLEARANCE_THRESHOLD_M` (that 0.10 m cooperative gate is unchanged). Tracking uses `OVERHANG_TRACK_PEAK_BUDGET_M` and `OVERHANG_TRACK_RMS_BUDGET_M`, not the check G or CAD-loop budgets.
+
+The placeholder bed is a planning-scene box under the part footprint with its top face at 0.02 m, below the band. A box at nozzle height intersected `right_gripper_link` on the walk to the support pose. Departures still remove that box, plan to the ready pose, and put it back. A pose that is already in the band uses the Jacobian walker.
+
+The overhang gates in `overhang.py` come from one completed Gazebo overhang in this cell, taken while wider provisional gates were still in force. Left-arm tracking was peak 0.624 mm and RMS 0.187 mm. Right-arm support hold was peak 0.020 mm and RMS 0.020 mm, and the settle error was 0.020 mm. The tip-to-tip minimum was 27.253 mm. Tracking and hold are twice those errors, rounded up to 0.1 mm: peak 1.3 mm, RMS 0.4 mm, and hold 0.1 mm (twice the larger of the settle error and the hold peak). The same 0.1 mm is the settle gate and the support-loss trip. The tip-clearance gate is half that minimum, rounded down to 1 mm, which is 13 mm. Commanded vertical separation stays at least 20 mm. None of these is a hardware spec. Checks G, I, K, L, and M keep their existing budgets.
+
 ## Run the container test
 
 From the repo root, on a machine that already has Docker:

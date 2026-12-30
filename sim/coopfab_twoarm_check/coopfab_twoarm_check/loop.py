@@ -568,6 +568,7 @@ def build_manifest(
     bag_dir,
     seam=None,
     executed_path=None,
+    overhang=None,
 ):
     document = {
         "input_sha256": sha256_file(stl_path),
@@ -583,6 +584,8 @@ def build_manifest(
         document["executed_path"] = executed_path
     if seam is not None:
         document["seam"] = seam
+    if overhang is not None:
+        document["overhang"] = overhang
     return document
 
 

@@ -46,6 +46,12 @@
   +Z continues out from the wrist). Inertial matches upstream
   gripper_frame_link in so_arm101_macro.xacro (mass 1e-9, inertia all
   zeros). No collision mesh and no invented hotend tensor.
+
+  The right nozzle TCP is the support contact for the paired overhang
+  print. Same placeholder offset and the same dummy inertial. There is
+  no second tip frame and no upstream link inertial edit. The Y offset
+  between the print line and that pose is support_offset_y_m in
+  overhang.py, a sim clearance offset, not a measured finger.
 -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="so101_dual">
   <xacro:arg name="ros2_control_hardware_type" default="mock_components"/>

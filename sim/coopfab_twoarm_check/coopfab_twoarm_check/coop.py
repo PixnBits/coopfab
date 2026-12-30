@@ -288,6 +288,9 @@ class ZoneLock:
         self.events = []
         self.violations = []
         self._open = None
+        # Paired support-print. While set, both arms may occupy the band.
+        # The phase-2 single-arm rule applies again as soon as it clears.
+        self.paired = False
 
     def grant(self, arm, peer_in_band):
         if self.holder == arm:
@@ -332,6 +335,9 @@ class ZoneLock:
         return True
 
     def observe(self, left_in_band, right_in_band):
+        if self.paired:
+            self._open = None
+            return
         problem = None
         if left_in_band and right_in_band:
             problem = "both_in_band"
