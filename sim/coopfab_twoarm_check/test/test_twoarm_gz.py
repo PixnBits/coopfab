@@ -26,11 +26,19 @@ from collections import deque
 
 import pytest
 import rclpy
-import yaml
 from rclpy.executors import SingleThreadedExecutor
 from ament_index_python.packages import get_package_share_directory
 from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
-from coopfab_twoarm_check.bag_wait import recorder_command, wait_for_messages, wait_for_subscriptions
+from coopfab_twoarm_check.bag_wait import (
+    BagWaitError,
+    EchoWatch,
+    count_closed_topics,
+    recorder_command,
+    require_recorded_messages,
+    run_retrying,
+    wait_for_messages,
+    wait_for_subscriptions,
+)
 from coopfab_twoarm_check.cm_client import call_bounded, require_patched_rmw, switch_idempotent
 from rcl_interfaces.srv import GetParameters
 from geometry_msgs.msg import PoseStamped
@@ -151,29 +159,6 @@ REQUIRED_BAG_TOPICS = (
 ARM_JOINT_NAMES = tuple(
     f"{side}_{suffix}" for side in ("left", "right") for suffix in ARM_JOINT_SUFFIXES
 )
-
-
-def _topic_message_counts(metadata_text):
-    loaded = yaml.safe_load(metadata_text)
-    if not isinstance(loaded, dict):
-        return {}
-    info = loaded.get("rosbag2_bagfile_information", loaded)
-    if not isinstance(info, dict):
-        return {}
-    entries = info.get("topics_with_message_count")
-    if not isinstance(entries, list):
-        return {}
-    counts = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        meta = entry.get("topic_metadata")
-        if not isinstance(meta, dict):
-            continue
-        name = meta.get("name")
-        if isinstance(name, str):
-            counts[name] = int(entry.get("message_count") or 0)
-    return counts
 
 
 def _bag_joint_span(bag_dir, names):
@@ -911,23 +896,32 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         Joints reuse the existing subscription. Clock, the deposited path,
         and the watchdog are witnessed by ``ros2 topic echo --once`` so
         this executor does not take those callbacks during check G.
+        An echo that exits because the type is not known yet is started
+        again. One failed exit is not a missing message.
         """
         self._bag_counts = {topic: 0 for topic in REQUIRED_BAG_TOPICS}
         self._joints.bag_note = self._note_bag
-        self._bag_echoes = []
+        self._bag_echoes = {}
+        self._echo_specs = {}
+        self._echo_watches = {}
+        self._echo_handles = {}
         self._bag_echo_logs = []
         self._start_topic_echo("/clock", "best_effort", "volatile")
         self._start_topic_echo(DEPOSITED_TOPIC, "reliable", "volatile")
         self._start_topic_echo("/coopfab/watchdog", "reliable", "volatile")
 
     def _start_topic_echo(self, topic, reliability, durability):
-        safe = topic.strip("/").replace("/", "_")
-        handle = open(
-            os.path.join(ARTIFACTS, "logs", f"bag_echo_{safe}.log"),
-            "w",
-            encoding="utf-8",
-        )
-        self._bag_echo_logs.append(handle)
+        self._echo_specs[topic] = (reliability, durability)
+        handle = self._echo_handles.get(topic)
+        if handle is None:
+            safe = topic.strip("/").replace("/", "_")
+            handle = open(
+                os.path.join(ARTIFACTS, "logs", f"bag_echo_{safe}.log"),
+                "a",
+                encoding="utf-8",
+            )
+            self._echo_handles[topic] = handle
+            self._bag_echo_logs.append(handle)
         proc = subprocess.Popen(
             [
                 "ros2",
@@ -944,21 +938,41 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        self._bag_echoes.append((topic, proc))
+        self._bag_echoes[topic] = proc
+        if topic not in self._echo_watches:
+            self._echo_watches[topic] = EchoWatch()
+
+    def _read_echo_log(self, topic):
+        handle = self._echo_handles.get(topic)
+        if handle is None:
+            return ""
+        try:
+            handle.flush()
+            with open(handle.name, encoding="utf-8", errors="replace") as log:
+                return log.read()
+        except OSError:
+            return ""
 
     def _bag_message_counts(self):
         counts = getattr(self, "_bag_counts", None) or {}
-        for topic, proc in getattr(self, "_bag_echoes", ()):
-            if counts.get(topic, 0) >= 1:
+        now = time.monotonic()
+        for topic, proc in list(getattr(self, "_bag_echoes", {}).items()):
+            watch = self._echo_watches.get(topic)
+            if watch is None:
                 continue
-            if proc.poll() == 0:
+            returncode = None if proc.poll() is None else proc.returncode
+            action = watch.observe(returncode, self._read_echo_log(topic), now)
+            if action == "seen":
                 counts[topic] = 1
+            elif action == "restart":
+                reliability, durability = self._echo_specs[topic]
+                self._start_topic_echo(topic, reliability, durability)
         return counts
 
     def _close_bag_witnesses(self):
         if getattr(self, "_joints", None) is not None:
             self._joints.bag_note = None
-        for _topic, proc in getattr(self, "_bag_echoes", ()):
+        for proc in getattr(self, "_bag_echoes", {}).values():
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -975,10 +989,11 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
-        self._bag_echoes = []
+        self._bag_echoes = {}
         for handle in getattr(self, "_bag_echo_logs", ()):
             handle.close()
         self._bag_echo_logs = []
+        self._echo_handles = {}
 
     def _stop_bag(self):
         proc = getattr(self, "_bag", None)
@@ -989,13 +1004,18 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         error = None
         try:
             if proc.poll() is None and getattr(self, "_bag_counts", None) is not None:
-                wait_for_messages(
-                    REQUIRED_BAG_TOPICS,
-                    self._bag_message_counts,
-                    now=time.monotonic,
-                    sleep=self._bag_sleep,
-                    poll_exited=lambda: self._bag is None or self._bag.poll() is not None,
-                )
+                try:
+                    # Retry an unknown-type echo inside this wait. The closed
+                    # bag, read after the recorder stops, is the pass/fail count.
+                    wait_for_messages(
+                        REQUIRED_BAG_TOPICS,
+                        self._bag_message_counts,
+                        now=time.monotonic,
+                        sleep=self._bag_sleep,
+                        poll_exited=lambda: self._bag is None or self._bag.poll() is not None,
+                    )
+                except BagWaitError:
+                    pass
         except Exception as exc:
             error = exc
         finally:
@@ -1024,32 +1044,47 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         if error is not None:
             raise error
 
+    def _ros_bag_info(self, bag_dir):
+        """Run ``ros2 bag info``. A non-zero exit is retried a bounded number of times."""
+
+        def run():
+            proc = subprocess.run(
+                ["ros2", "bag", "info", bag_dir],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+        return run_retrying(run, self._bag_sleep)
+
+    def _recorded_counts(self, bag_dir, required):
+        """Pass/fail counts from footered mcap pieces. Names a topic that is absent."""
+        counts = count_closed_topics(bag_dir)
+        try:
+            require_recorded_messages(counts, required)
+        except BagWaitError as exc:
+            self.fail(str(exc))
+        return counts
+
     def _check_bag_and_gitignore(self):
         self.assertIsNotNone(self._bag_dir, "bag directory was not set")
         self.assertTrue(self._bag_dir.startswith(ARTIFACTS + os.sep), f"bag is outside artifacts: {self._bag_dir}")
         metadata = os.path.join(self._bag_dir, "metadata.yaml")
         self.assertTrue(os.path.isfile(metadata), f"rosbag2 metadata missing under {self._bag_dir}")
-        info = subprocess.run(
-            ["ros2", "bag", "info", self._bag_dir],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        returncode, stdout, stderr = self._ros_bag_info(self._bag_dir)
         info_path = os.path.join(ARTIFACTS, "logs", "bag_gz_info.log")
         with open(info_path, "w", encoding="utf-8") as handle:
-            handle.write(info.stdout)
-            handle.write(info.stderr)
-        self.assertEqual(info.returncode, 0, f"ros2 bag info failed: {info.stderr}")
+            handle.write(stdout)
+            handle.write(stderr)
+        self.assertEqual(returncode, 0, f"ros2 bag info failed: {stderr}")
         mcaps = [name for name in os.listdir(self._bag_dir) if name.endswith(".mcap")]
         self.assertTrue(mcaps, f"no mcap file in {self._bag_dir}")
         mcap_path = os.path.join(self._bag_dir, mcaps[0])
         self.assertGreater(os.path.getsize(mcap_path), 0, f"mcap is empty: {mcap_path}")
-        with open(metadata, encoding="utf-8") as metadata_file:
-            metadata_text = metadata_file.read()
-        counts = _topic_message_counts(metadata_text)
+        counts = self._recorded_counts(self._bag_dir, REQUIRED_BAG_TOPICS)
         for topic in REQUIRED_BAG_TOPICS:
-            self.assertIn(topic, info.stdout, f"{topic} missing from ros2 bag info")
-            self.assertGreater(counts.get(topic, 0), 0, f"{topic} message_count is {counts.get(topic)}")
+            self.assertIn(topic, stdout, f"{topic} missing from ros2 bag info")
         _write_log("bag_gz_counts.log", f"{self._bag_dir}\n" + "\n".join(f"{k} {v}" for k, v in sorted(counts.items())))
 
         env = os.environ.copy()
@@ -1118,23 +1153,18 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         bag_dir = os.path.join(report_dir, "bag")
         metadata = os.path.join(bag_dir, "metadata.yaml")
         self.assertTrue(os.path.isfile(metadata), f"loop bag metadata missing under {bag_dir}")
-        info = subprocess.run(
-            ["ros2", "bag", "info", bag_dir],
-            capture_output=True,
-            text=True,
-            check=False,
+        returncode, _stdout, stderr = self._ros_bag_info(bag_dir)
+        self.assertEqual(returncode, 0, f"loop bag info failed: {stderr}")
+        self._recorded_counts(
+            bag_dir,
+            (
+                "/joint_states",
+                "/coopfab/deposited_path",
+                "/coopfab/commanded_extrusion_rate",
+                "/coopfab/commanded_tcp_speed",
+                "/monitored_planning_scene",
+            ),
         )
-        self.assertEqual(info.returncode, 0, f"loop bag info failed: {info.stderr}")
-        with open(metadata, encoding="utf-8") as handle:
-            counts = _topic_message_counts(handle.read())
-        for topic in (
-            "/joint_states",
-            "/coopfab/deposited_path",
-            "/coopfab/commanded_extrusion_rate",
-            "/coopfab/commanded_tcp_speed",
-            "/monitored_planning_scene",
-        ):
-            self.assertGreater(counts.get(topic, 0), 0, f"{topic} message_count is {counts.get(topic)}")
 
     def _check_i_loop(self):
         self._publish_command("start_i")
@@ -1196,9 +1226,7 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
     def _assert_bag_joint_span(self, bag_dir):
         metadata = os.path.join(bag_dir, "metadata.yaml")
         self.assertTrue(os.path.isfile(metadata), f"loop bag metadata missing under {bag_dir}")
-        with open(metadata, encoding="utf-8") as handle:
-            counts = _topic_message_counts(handle.read())
-        self.assertGreater(counts.get("/joint_states", 0), 0, f"/joint_states missing in {bag_dir}")
+        self._recorded_counts(bag_dir, ("/joint_states",))
         try:
             span, count, complete = _bag_joint_span(bag_dir, ARM_JOINT_NAMES)
         except Exception as exc:
@@ -1705,12 +1733,11 @@ class TestTwoArmGazeboChecks(unittest.TestCase):
         self.assertTrue(os.path.isfile(metadata), f"tool bag metadata missing under {bag_dir}")
         mcaps = [name for name in os.listdir(bag_dir) if name.endswith(".mcap")]
         self.assertTrue(mcaps, f"no mcap in {bag_dir}")
-        with open(metadata, encoding="utf-8") as handle:
-            counts = _topic_message_counts(handle.read())
-        for topic in ("/joint_states", "/coopfab/print_status"):
-            self.assertGreater(counts.get(topic, 0), 0, f"{topic} missing in {bag_dir}")
+        required = ["/joint_states", "/coopfab/print_status"]
         if seat:
-            self.assertGreater(counts.get(SEAT_TOPIC, 0), 0, f"{SEAT_TOPIC} missing in {bag_dir}")
+            required.append(SEAT_TOPIC)
+        counts = self._recorded_counts(bag_dir, required)
+        if seat:
             texts = _bag_strings(bag_dir, SEAT_TOPIC)
             self.assertTrue(texts, f"no {SEAT_TOPIC} payload in {bag_dir}")
             return counts, texts

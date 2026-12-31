@@ -5,7 +5,12 @@ import unittest
 
 from coopfab_twoarm_check.bag_wait import (
     BagWaitError,
+    EchoWatch,
     closed_mcap_segments,
+    footered_segment_names,
+    require_recorded_messages,
+    run_retrying,
+    sum_topic_counts,
     topics_awaiting_message,
     wait_for_joint_arms,
     wait_for_messages,
@@ -124,6 +129,78 @@ class BagWaitTests(unittest.TestCase):
         )
         self.assertIn("left_shoulder_pan_joint", seen)
         self.assertIn("right_shoulder_pan_joint", seen)
+
+    def test_unknown_type_echo_is_retried(self):
+        unknown = (
+            "WARNING: topic [/coopfab/watchdog] does not appear to be published yet\n"
+            "Could not determine the type for the passed topic\n"
+        )
+        watch = EchoWatch()
+        self.assertEqual(watch.observe(1, unknown, 0.0), "restart")
+        self.assertEqual(watch.seen, 0)
+        self.assertEqual(watch.restarts, 1)
+        self.assertEqual(watch.observe(1, unknown, 0.0), "wait")
+        self.assertEqual(watch.restarts, 1)
+        self.assertEqual(watch.observe(1, unknown, watch.not_before), "restart")
+        self.assertEqual(watch.observe(0, "data: OK\n", watch.not_before), "seen")
+        self.assertEqual(watch.seen, 1)
+        stuck = EchoWatch()
+        self.assertEqual(stuck.observe(1, "usage: ros2 topic echo", 0.0), "failed")
+        self.assertEqual(stuck.restarts, 0)
+        calls = {"n": 0}
+
+        def run():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return (1, unknown)
+            return (0, "Topic: /coopfab/watchdog")
+
+        slept = []
+        result = run_retrying(run, slept.append, attempts=5)
+        self.assertEqual(result[0], 0)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(slept, [0.2, 0.4])
+
+    def test_closed_segment_counts_name_a_missing_topic(self):
+        self.assertEqual(
+            footered_segment_names("/tmp/run/bag", ["bag_0.mcap"], lambda _name: True),
+            ["bag_0.mcap"],
+        )
+        self.assertEqual(
+            closed_mcap_segments("/tmp/run/bag", ["bag_0.mcap"]),
+            [],
+        )
+        closed = footered_segment_names(
+            "/tmp/run/follow_up_bag",
+            ["follow_up_bag_0.mcap", "follow_up_bag_1.mcap", "bag_0.mcap"],
+            lambda name: name != "follow_up_bag_1.mcap",
+        )
+        self.assertEqual(closed, ["follow_up_bag_0.mcap"])
+        pieces = {
+            "follow_up_bag_0.mcap": {"/joint_states": 10, "/clock": 4},
+            "follow_up_bag_1.mcap": {"/coopfab/watchdog": 595, "/joint_states": 2},
+        }
+        both = footered_segment_names(
+            "/tmp/run/follow_up_bag",
+            list(pieces),
+            lambda _name: True,
+        )
+        counts = sum_topic_counts(pieces[name] for name in both)
+        self.assertEqual(counts["/coopfab/watchdog"], 595)
+        self.assertEqual(counts["/joint_states"], 12)
+        with self.assertRaises(BagWaitError) as caught:
+            require_recorded_messages(
+                counts,
+                ("/joint_states", "/coopfab/watchdog", "/coopfab/deposited_path"),
+            )
+        self.assertEqual(caught.exception.reason, "closed")
+        self.assertEqual(caught.exception.missing, ("/coopfab/deposited_path",))
+        self.assertIn(
+            "closed bag has no message on /coopfab/deposited_path",
+            str(caught.exception),
+        )
+        self.assertNotIn("/joint_states", caught.exception.missing)
+        self.assertNotIn("/coopfab/watchdog", caught.exception.missing)
 
 
 if __name__ == "__main__":

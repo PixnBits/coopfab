@@ -35,10 +35,16 @@ import unittest
 
 import pytest
 import rclpy
-import yaml
 from ament_index_python.packages import get_package_share_directory
 from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
-from coopfab_twoarm_check.bag_wait import recorder_command, wait_for_messages, wait_for_subscriptions
+from coopfab_twoarm_check.bag_wait import (
+    BagWaitError,
+    count_closed_topics,
+    recorder_command,
+    require_recorded_messages,
+    wait_for_messages,
+    wait_for_subscriptions,
+)
 from coopfab_twoarm_check.cm_client import call_bounded, require_patched_rmw, switch_idempotent
 from geometry_msgs.msg import Pose, PoseStamped
 from launch import LaunchDescription
@@ -103,36 +109,6 @@ JOINT_QOS = QoSProfile(
 )
 
 REQUIRED_BAG_TOPICS = ("/joint_states", "/monitored_planning_scene", "/coopfab/watchdog")
-
-
-def _topic_message_counts(metadata_text):
-    """Parse per-topic counts from rosbag2 metadata.
-
-    Only entries under ``topics_with_message_count`` are used. The first
-    top-level ``message_count`` is the bag total: it can be > 0 while a
-    required topic recorded nothing.
-    """
-    loaded = yaml.safe_load(metadata_text)
-    if not isinstance(loaded, dict):
-        return {}
-    info = loaded.get("rosbag2_bagfile_information", loaded)
-    if not isinstance(info, dict):
-        return {}
-    entries = info.get("topics_with_message_count")
-    if not isinstance(entries, list):
-        return {}
-    counts = {}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        meta = entry.get("topic_metadata")
-        if not isinstance(meta, dict):
-            continue
-        name = meta.get("name")
-        if not isinstance(name, str):
-            continue
-        counts[name] = int(entry.get("message_count") or 0)
-    return counts
 
 
 def _emit_check_c_path(kind, error_code, waypoints):
@@ -1034,13 +1010,12 @@ class TestTwoArmChecks(unittest.TestCase):
             metadata_text,
             "metadata has no topics_with_message_count",
         )
-        # Do not use the first message_count. That is the bag total, so a
-        # required topic with count 0 would still pass.
-        counts = _topic_message_counts(metadata_text)
-        for topic in REQUIRED_BAG_TOPICS:
-            self.assertIn(topic, metadata_text, f"{topic} was not recorded")
-            self.assertIn(topic, counts, f"{topic} missing from topics_with_message_count")
-            self.assertGreater(counts[topic], 0, f"{topic} message_count is {counts[topic]}")
+        # The bag total in metadata can be > 0 while one topic was never
+        # stored. The count that decides the check is read from the closed mcap.
+        try:
+            require_recorded_messages(count_closed_topics(self._bag_dir), REQUIRED_BAG_TOPICS)
+        except BagWaitError as exc:
+            self.fail(str(exc))
 
         status = self._git_status()
         self.assertEqual(
