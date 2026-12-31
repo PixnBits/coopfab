@@ -38,6 +38,7 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
+from coopfab_twoarm_check.bag_wait import recorder_command, wait_for_messages, wait_for_subscriptions
 from coopfab_twoarm_check.cm_client import call_bounded, require_patched_rmw, switch_idempotent
 from geometry_msgs.msg import Pose, PoseStamped
 from launch import LaunchDescription
@@ -58,7 +59,7 @@ from moveit_msgs.srv import (
     GetPositionIK,
     GetStateValidity,
 )
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import String
@@ -272,9 +273,46 @@ class TestTwoArmChecks(unittest.TestCase):
         now = time.monotonic()
         for name in msg.name:
             self._seen_joints[name] = now
+        self._note_bag("/joint_states")
 
     def _on_watchdog(self, msg):
         self._watchdog.append((time.monotonic(), msg.data))
+        self._note_bag("/coopfab/watchdog")
+
+    def _note_bag(self, topic):
+        counts = getattr(self, "_bag_counts", None)
+        if not counts or topic not in counts:
+            return
+        counts[topic] += 1
+
+    def _on_bag_scene(self, _msg):
+        self._note_bag("/monitored_planning_scene")
+
+    def _bag_sleep(self, seconds):
+        end = time.monotonic() + max(0.0, float(seconds))
+        while time.monotonic() < end:
+            remaining = end - time.monotonic()
+            if remaining <= 0.0:
+                break
+            rclpy.spin_once(self.node, timeout_sec=min(0.1, remaining))
+
+    def _read_bag_log(self):
+        path = getattr(self, "_bag_log_path", None)
+        if not path:
+            return ""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+        except OSError:
+            return ""
+
+    def _close_bag_witnesses(self):
+        for sub in getattr(self, "_bag_witnesses", ()) or ():
+            try:
+                self.node.destroy_subscription(sub)
+            except Exception:
+                pass
+        self._bag_witnesses = []
 
     def _spin_until(self, predicate, timeout, detail):
         end = time.monotonic() + timeout
@@ -403,53 +441,100 @@ class TestTwoArmChecks(unittest.TestCase):
         with open(qos_path, "w", encoding="utf-8") as qos_file:
             qos_file.write("\n".join(qos_lines))
         log_path = os.path.join(ARTIFACTS, "logs", "bag_record.log")
-        self._bag_log = open(log_path, "w", encoding="utf-8")
+        self._bag_log_path = log_path
+        self._bag_log = open(log_path, "w", encoding="utf-8", buffering=1)
+        self._bag_counts = None
+        self._bag_witnesses = []
         self._bag = subprocess.Popen(
-            [
-                "ros2",
-                "bag",
-                "record",
-                "-s",
-                "mcap",
-                "-o",
-                self._bag_dir,
-                "--qos-profile-overrides-path",
-                qos_path,
-                "/joint_states",
-                "/monitored_planning_scene",
-                "/coopfab/watchdog",
-            ],
+            recorder_command(
+                [
+                    "ros2",
+                    "bag",
+                    "record",
+                    "-s",
+                    "mcap",
+                    "-o",
+                    self._bag_dir,
+                    "--qos-profile-overrides-path",
+                    qos_path,
+                    *REQUIRED_BAG_TOPICS,
+                ]
+            ),
             stdout=self._bag_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        time.sleep(1.0)
-        if self._bag.poll() is not None:
-            self._bag_log.flush()
-            self.fail(f"ros2 bag record exited early, see {log_path}")
+        try:
+            wait_for_subscriptions(
+                REQUIRED_BAG_TOPICS,
+                self._read_bag_log,
+                now=time.monotonic,
+                sleep=self._bag_sleep,
+                poll_exited=lambda: self._bag is None or self._bag.poll() is not None,
+                timeout_s=BRINGUP_TIMEOUT_S,
+            )
+            self._bag_counts = {topic: 0 for topic in REQUIRED_BAG_TOPICS}
+            scene_qos = QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.VOLATILE,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=10,
+            )
+            self._bag_witnesses.append(
+                self.node.create_subscription(
+                    PlanningScene,
+                    "/monitored_planning_scene",
+                    self._on_bag_scene,
+                    scene_qos,
+                )
+            )
+        except Exception:
+            self._stop_bag()
+            raise
 
     def _stop_bag(self):
-        if self._bag is None:
+        proc = getattr(self, "_bag", None)
+        if proc is None:
+            self._close_bag_witnesses()
+            self._bag_counts = None
             return
-        if self._bag.poll() is None:
-            try:
-                os.killpg(self._bag.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            try:
-                self._bag.wait(timeout=20)
-            except subprocess.TimeoutExpired:
+        error = None
+        try:
+            if proc.poll() is None and getattr(self, "_bag_counts", None) is not None:
+                wait_for_messages(
+                    REQUIRED_BAG_TOPICS,
+                    lambda: self._bag_counts,
+                    now=time.monotonic,
+                    sleep=self._bag_sleep,
+                    poll_exited=lambda: self._bag is None or self._bag.poll() is not None,
+                )
+        except Exception as exc:
+            error = exc
+        finally:
+            self._close_bag_witnesses()
+            self._bag_counts = None
+            if proc.poll() is None:
                 try:
-                    os.killpg(self._bag.pid, signal.SIGTERM)
+                    os.killpg(proc.pid, signal.SIGINT)
                 except ProcessLookupError:
                     pass
                 try:
-                    self._bag.wait(timeout=10)
+                    proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:
-                    pass
-        if self._bag_log is not None:
-            self._bag_log.close()
-            self._bag_log = None
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if self._bag_log is not None:
+                self._bag_log.close()
+                self._bag_log = None
+            self._bag = None
+        if error is not None:
+            raise error
 
     def _check_a_mock_hardware_and_joints(self):
         self._spin_until(

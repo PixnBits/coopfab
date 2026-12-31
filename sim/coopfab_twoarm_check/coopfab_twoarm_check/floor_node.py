@@ -68,6 +68,7 @@ from coopfab_twoarm_check.floor_geom import (
     wrap_pi,
     yaw_of_quat,
 )
+from coopfab_twoarm_check.bag_wait import recorder_command, wait_for_messages, wait_for_subscriptions
 from coopfab_twoarm_check.loop import read_commit
 
 COMMAND_TOPIC = "/coopfab/floor_command"
@@ -218,6 +219,7 @@ class FloorCoordinator(Node):
                 self._vel[name] = float(msg.velocity[index])
         if all(name in self._pos for name in ARM_JOINTS):
             self._joint_hist.append((stamp, {name: self._pos[name] for name in ARM_JOINTS}))
+        self._note_bag_message("/joint_states")
 
     def _on_odom(self, msg):
         pose = msg.pose.pose
@@ -402,7 +404,14 @@ class FloorCoordinator(Node):
                 "budgets_label": "sim-derived",
             },
         )
-        self._stop_bag()
+        try:
+            self._stop_bag()
+        except Exception as exc:
+            self.get_logger().error(f"{kind} bag wait failed: {exc}")
+            report["pass"] = False
+            report["reason"] = "bag_wait"
+            report["error"] = str(exc)
+            self._write_json(report["path"], report)
         self._publish(self._done_line(kind, report))
 
     def _run(self, kind):
@@ -912,10 +921,45 @@ class FloorCoordinator(Node):
             "  avoid_ros_namespace_conventions: false",
         ]
 
+    def _note_bag_message(self, topic):
+        counts = getattr(self, "_bag_counts", None)
+        if not counts or topic not in counts:
+            return
+        counts[topic] += 1
+
+    def _bag_sleep(self, seconds):
+        end = time.monotonic() + max(0.0, float(seconds))
+        while time.monotonic() < end and rclpy.ok():
+            remaining = end - time.monotonic()
+            if remaining <= 0.0:
+                break
+            rclpy.spin_once(self, timeout_sec=min(0.05, remaining))
+
+    def _read_bag_log(self):
+        path = getattr(self, "_bag_log_path", None)
+        if not path:
+            return ""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+        except OSError:
+            return ""
+
+    def _bag_exited(self):
+        proc = getattr(self, "_bag", None)
+        return proc is None or proc.poll() is not None
+
     def _start_bag(self, report_dir):
         bag_dir = os.path.join(report_dir, "bag")
         if os.path.exists(bag_dir):
             shutil.rmtree(bag_dir)
+        topics = (
+            "/joint_states",
+            "/clock",
+            STATUS_TOPIC,
+            ODOM_TOPIC,
+            BASE_CMD_TOPIC,
+        )
         qos_path = os.path.join(report_dir, "bag_qos.yaml")
         lines = ["/joint_states:"]
         lines += self._qos_block("best_effort", 100)
@@ -931,78 +975,82 @@ class FloorCoordinator(Node):
         self._bag_log_path = log_path
         self._bag_log = open(log_path, "w", encoding="utf-8", buffering=1)
         self._bag_dir = bag_dir
-        command = [
-            "ros2",
-            "bag",
-            "record",
-            "-s",
-            "mcap",
-            "-o",
-            bag_dir,
-            "--qos-profile-overrides-path",
-            qos_path,
-            "/joint_states",
-            "/clock",
-            STATUS_TOPIC,
-            ODOM_TOPIC,
-            BASE_CMD_TOPIC,
-        ]
-        if shutil.which("stdbuf"):
-            command = ["stdbuf", "-oL", "-eL", *command]
+        # X reads /joint_states. Odom, cmd_vel, floor status, and clock are
+        # recorded and are not message-required for the stop gate.
+        self._bag_message_topics = ("/joint_states",)
+        self._bag_counts = None
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         self._bag = subprocess.Popen(
-            command,
+            recorder_command(
+                [
+                    "ros2",
+                    "bag",
+                    "record",
+                    "-s",
+                    "mcap",
+                    "-o",
+                    bag_dir,
+                    "--qos-profile-overrides-path",
+                    qos_path,
+                    *topics,
+                ]
+            ),
             stdout=self._bag_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
             env=env,
         )
-        self._wait_for_bag()
-
-    def _wait_for_bag(self):
-        needle = "Subscribed to topic '/joint_states'"
-        deadline = time.monotonic() + 30.0
-        text = ""
-        while time.monotonic() < deadline:
-            rclpy.spin_once(self, timeout_sec=0.2)
-            try:
-                with open(self._bag_log_path, encoding="utf-8", errors="replace") as handle:
-                    text = handle.read()
-            except OSError:
-                text = ""
-            if needle in text:
-                self._spin_for(0.3)
-                return
-            if self._bag is not None and self._bag.poll() is not None:
-                raise RuntimeError(f"bag recorder exited before subscribing: {text[-1000:]}")
-        raise RuntimeError(f"bag recorder did not subscribe to /joint_states: {text[-1000:]}")
+        wait_for_subscriptions(
+            topics,
+            self._read_bag_log,
+            now=time.monotonic,
+            sleep=self._bag_sleep,
+            poll_exited=self._bag_exited,
+        )
+        self._bag_counts = {"/joint_states": 0}
 
     def _stop_bag(self):
         proc = getattr(self, "_bag", None)
         if proc is None:
             return
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
+        error = None
+        try:
+            if proc.poll() is None and getattr(self, "_bag_counts", None) is not None:
+                wait_for_messages(
+                    getattr(self, "_bag_message_topics", ()),
+                    lambda: getattr(self, "_bag_counts", None),
+                    now=time.monotonic,
+                    sleep=self._bag_sleep,
+                    poll_exited=self._bag_exited,
+                )
+        except Exception as exc:
+            error = exc
+        finally:
+            self._bag_counts = None
+            if proc.poll() is None:
                 try:
-                    os.killpg(proc.pid, signal.SIGTERM)
+                    os.killpg(proc.pid, signal.SIGINT)
                 except ProcessLookupError:
                     pass
                 try:
-                    proc.wait(timeout=10)
+                    proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:
-                    pass
-        log = getattr(self, "_bag_log", None)
-        if log is not None:
-            log.close()
-            self._bag_log = None
-        self._bag = None
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
+            log = getattr(self, "_bag_log", None)
+            if log is not None:
+                log.close()
+                self._bag_log = None
+            self._bag = None
+        if error is not None:
+            raise error
 
     def _write_json(self, path, document):
         with open(path, "w", encoding="utf-8") as handle:

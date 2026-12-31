@@ -19,7 +19,6 @@ arm's FollowJointTrajectory goal. Commanded motion then stops.
 import json
 import math
 import os
-import shutil
 import signal
 import subprocess
 import time
@@ -188,6 +187,38 @@ from coopfab_twoarm_check.toolpath import (
     sample_joint_values,
     segment_from,
     with_exact_joint_goal,
+)
+from coopfab_twoarm_check.bag_wait import (
+    recorder_command,
+    wait_for_messages,
+    wait_for_subscriptions,
+)
+
+# Topics a check reads back out of its bag. Other recorded topics are
+# expected-silent for that check: they are subscribed, and a message is
+# not required. Check V passes the functional-test topics as silent
+# because that stage does not run and the result count must stay 0.
+SPAN_BAG_MESSAGES = ("/joint_states",)
+PRINT_BAG_MESSAGES = (
+    "/joint_states",
+    DEPOSITED_TOPIC,
+    "/coopfab/commanded_extrusion_rate",
+    "/coopfab/commanded_tcp_speed",
+    "/monitored_planning_scene",
+)
+TOOL_BAG_MESSAGES = ("/joint_states", STATUS_TOPIC)
+SEAT_BAG_MESSAGES = TOOL_BAG_MESSAGES + (SEAT_TOPIC,)
+PIPELINE_BAG_MESSAGES = SEAT_BAG_MESSAGES + (
+    TEMP_TOPIC,
+    FUNCTIONAL_TRIGGER_TOPIC,
+    FUNCTIONAL_RESULT_TOPIC,
+)
+V_BAG_MESSAGES = SEAT_BAG_MESSAGES + (TEMP_TOPIC,)
+SCENE_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.VOLATILE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
 )
 
 REPO = os.environ.get("COOPFAB_ROOT", "/ws/src/coopfab")
@@ -387,6 +418,7 @@ class FakePrintHead(Node):
             self._pos[name] = float(msg.position[index])
             if index < len(velocities):
                 self._vel[name] = float(velocities[index])
+        self._note_bag_message("/joint_states")
 
     def _on_command(self, msg):
         self._command = msg.data.strip()
@@ -396,6 +428,7 @@ class FakePrintHead(Node):
         msg = String()
         msg.data = text
         self._status_pub.publish(msg)
+        self._note_bag_message(STATUS_TOPIC)
         log_dir = os.path.join(REPO, "artifacts", "logs")
         os.makedirs(log_dir, exist_ok=True)
         with open(os.path.join(log_dir, "print_head.log"), "a", encoding="utf-8") as handle:
@@ -568,6 +601,7 @@ class FakePrintHead(Node):
         self._marker.header.stamp = self.get_clock().now().to_msg()
         self._marker.points = list(self._deposit_points)
         self._deposit_pub.publish(self._marker)
+        self._note_bag_message(DEPOSITED_TOPIC)
 
     def _wait_ready(self):
         self._publish("waiting for controllers and MoveIt")
@@ -1246,7 +1280,71 @@ class FakePrintHead(Node):
             "  avoid_ros_namespace_conventions: false",
         ]
 
-    def _start_loop_bag(self, report_dir, extra_topics=None, bag_name="bag"):
+    def _note_bag_message(self, topic):
+        counts = getattr(self, "_bag_counts", None)
+        if not counts or topic not in counts:
+            return
+        counts[topic] += 1
+
+    def _bag_sleep(self, seconds):
+        if seconds > 0.0:
+            self._spin(seconds)
+
+    def _read_loop_bag_log(self):
+        path = getattr(self, "_loop_bag_log_path", None)
+        if not path:
+            return ""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+        except OSError:
+            return ""
+
+    def _loop_bag_exited(self):
+        proc = getattr(self, "_loop_bag", None)
+        return proc is None or proc.poll() is not None
+
+    def _on_bag_scene(self, _msg):
+        self._note_bag_message("/monitored_planning_scene")
+
+    def _open_bag_witnesses(self):
+        """Count messages only after the recorder has subscribed.
+
+        A pre-subscribe publish must not satisfy the stop gate. The scene
+        topic has no publisher in this node, so a short-lived subscription
+        witnesses it. Other required topics are counted at their existing
+        publish sites and at the joint-state callback.
+        """
+        self._bag_counts = {topic: 0 for topic in self._bag_message_topics}
+        self._bag_witnesses = []
+        if "/monitored_planning_scene" not in self._bag_counts:
+            return
+        self._bag_witnesses.append(
+            self.create_subscription(
+                PlanningScene,
+                "/monitored_planning_scene",
+                self._on_bag_scene,
+                SCENE_QOS,
+            )
+        )
+
+    def _close_bag_witnesses(self):
+        for sub in getattr(self, "_bag_witnesses", ()) or ():
+            try:
+                self.destroy_subscription(sub)
+            except Exception:
+                pass
+        self._bag_witnesses = []
+        self._bag_counts = None
+
+    def _start_loop_bag(
+        self,
+        report_dir,
+        extra_topics=None,
+        bag_name="bag",
+        message_topics=(),
+        expected_silent=(),
+    ):
         bag_dir = os.path.join(report_dir, bag_name)
         qos_path = os.path.join(report_dir, f"{bag_name}_qos.yaml")
         lines = ["/joint_states:"]
@@ -1274,16 +1372,7 @@ class FakePrintHead(Node):
         self._loop_bag_log_path = log_path
         self._loop_bag_log = open(log_path, "w", encoding="utf-8", buffering=1)
         self._loop_bag_dir = bag_dir
-        command = [
-            "ros2",
-            "bag",
-            "record",
-            "-s",
-            "mcap",
-            "-o",
-            bag_dir,
-            "--qos-profile-overrides-path",
-            qos_path,
+        topics = [
             "/joint_states",
             "/clock",
             "/coopfab/deposited_path",
@@ -1293,69 +1382,85 @@ class FakePrintHead(Node):
             "/monitored_planning_scene",
             *(extra_topics or ()),
         ]
-        if shutil.which("stdbuf"):
-            command = ["stdbuf", "-oL", "-eL", *command]
+        self._bag_message_topics = tuple(message_topics)
+        self._bag_silent = tuple(expected_silent)
+        self._bag_counts = None
+        self._bag_witnesses = []
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         self._loop_bag = subprocess.Popen(
-            command,
+            recorder_command(
+                [
+                    "ros2",
+                    "bag",
+                    "record",
+                    "-s",
+                    "mcap",
+                    "-o",
+                    bag_dir,
+                    "--qos-profile-overrides-path",
+                    qos_path,
+                    *topics,
+                ]
+            ),
             stdout=self._loop_bag_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
             env=env,
         )
-        self._wait_for_joint_states_bag()
+        # Subscribe to every recorded topic before the check moves or refuses.
+        wait_for_subscriptions(
+            topics,
+            self._read_loop_bag_log,
+            now=time.monotonic,
+            sleep=self._bag_sleep,
+            poll_exited=self._loop_bag_exited,
+        )
+        if message_topics:
+            self._open_bag_witnesses()
 
     def _stop_loop_bag(self):
         proc = getattr(self, "_loop_bag", None)
         if proc is None:
             return
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
+        error = None
+        try:
+            if proc.poll() is None and getattr(self, "_bag_counts", None) is not None:
+                wait_for_messages(
+                    getattr(self, "_bag_message_topics", ()),
+                    lambda: getattr(self, "_bag_counts", None),
+                    now=time.monotonic,
+                    sleep=self._bag_sleep,
+                    poll_exited=self._loop_bag_exited,
+                    expected_silent=getattr(self, "_bag_silent", ()),
+                )
+        except Exception as exc:
+            error = exc
+        finally:
+            self._close_bag_witnesses()
+            if proc.poll() is None:
                 try:
-                    os.killpg(proc.pid, signal.SIGTERM)
+                    os.killpg(proc.pid, signal.SIGINT)
                 except ProcessLookupError:
                     pass
                 try:
-                    proc.wait(timeout=10)
+                    proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:
-                    pass
-        log = getattr(self, "_loop_bag_log", None)
-        if log is not None:
-            log.close()
-            self._loop_bag_log = None
-        self._loop_bag = None
-
-    def _wait_for_joint_states_bag(self):
-        """Block until the recorder is subscribed, then let a few messages land.
-
-        Check J used to stop the bag before the recorder subscribed, so the
-        bag could omit /joint_states. The log line is the subscription itself.
-        """
-        needle = "Subscribed to topic '/joint_states'"
-        log_path = self._loop_bag_log_path
-        deadline = time.monotonic() + 30.0
-        text = ""
-        while time.monotonic() < deadline:
-            self._spin(0.2)
-            try:
-                with open(log_path, encoding="utf-8", errors="replace") as handle:
-                    text = handle.read()
-            except OSError:
-                text = ""
-            if needle in text:
-                self._spin(0.5)
-                return
-            proc = self._loop_bag
-            if proc is not None and proc.poll() is not None:
-                raise RuntimeError(f"bag recorder exited before subscribing: {text[-1000:]}")
-        raise RuntimeError(f"bag recorder did not subscribe to /joint_states: {text[-1000:]}")
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
+            log = getattr(self, "_loop_bag_log", None)
+            if log is not None:
+                log.close()
+                self._loop_bag_log = None
+            self._loop_bag = None
+        if error is not None:
+            raise error
 
     def _arm_joint_positions(self):
         names = arm_joint_names("left") + arm_joint_names("right")
@@ -1521,6 +1626,7 @@ class FakePrintHead(Node):
         self._marker.points = []
         self._marker.header.stamp = self.get_clock().now().to_msg()
         self._deposit_pub.publish(self._marker)
+        self._note_bag_message(DEPOSITED_TOPIC)
         self._marker.action = Marker.ADD
 
     def _publish_loop_rates(self, extrude):
@@ -1530,6 +1636,8 @@ class FakePrintHead(Node):
         rate.data = float(filament_rate_m_s()) if extrude else 0.0
         self._speed_pub.publish(speed)
         self._rate_pub.publish(rate)
+        self._note_bag_message("/coopfab/commanded_tcp_speed")
+        self._note_bag_message("/coopfab/commanded_extrusion_rate")
 
     def _execute_leg(
         self,
@@ -1704,7 +1812,8 @@ class FakePrintHead(Node):
         self._cad_seed = None
         start_joints = None
         try:
-            self._start_loop_bag(report_dir)
+            messages = PRINT_BAG_MESSAGES if mode == "i" else SPAN_BAG_MESSAGES
+            self._start_loop_bag(report_dir, message_topics=messages)
             self._spin(0.3)
             if mode == "j":
                 start_joints = self._arm_joint_positions()
@@ -1944,7 +2053,7 @@ class FakePrintHead(Node):
         os.makedirs(report_dir, exist_ok=True)
         self._reset_coop_run(mode)
         try:
-            self._start_loop_bag(report_dir)
+            self._start_loop_bag(report_dir, message_topics=PRINT_BAG_MESSAGES)
             stl, version, settings_sha = self._slice_coop_plate(report_dir)
             cells = build_cells(include_unreachable=(mode == "m"))
             commit = read_commit(REPO)
@@ -2054,7 +2163,7 @@ class FakePrintHead(Node):
         os.makedirs(report_dir, exist_ok=True)
         self._reset_coop_run("n")
         try:
-            self._start_loop_bag(report_dir)
+            self._start_loop_bag(report_dir, message_topics=SPAN_BAG_MESSAGES)
             start = self._arm_joint_positions()
             right = self._nozzle("right")
             if in_band(right):
@@ -2575,7 +2684,7 @@ class FakePrintHead(Node):
         self._reset_overhang_run(mode)
         document = None
         try:
-            self._start_loop_bag(report_dir)
+            self._start_loop_bag(report_dir, message_topics=PRINT_BAG_MESSAGES)
             stl, version, settings_sha = self._slice_stamp(report_dir)
             commit = read_commit(REPO)
             self._activate_arm("left")
@@ -2644,7 +2753,7 @@ class FakePrintHead(Node):
         part = nominal_part()
         support = part["support_m"]
         try:
-            self._start_loop_bag(report_dir)
+            self._start_loop_bag(report_dir, message_topics=SPAN_BAG_MESSAGES)
             start = self._arm_joint_positions()
             point = self._measured_tcp("right")
             if point is None:
@@ -2718,6 +2827,7 @@ class FakePrintHead(Node):
             f"tool_id={event.get('tool_id')} seated={seated} ok={ok} injected={injected}"
         )
         self._seat_pub.publish(msg)
+        self._note_bag_message(SEAT_TOPIC)
 
     def _with_left(self, left_joints):
         merged = dict(self._pos)
@@ -3533,7 +3643,12 @@ class FakePrintHead(Node):
         try:
             self._loop_goals = 0
             self._count_loop_goals = False
-            self._start_loop_bag(report_dir, extra_topics=(SEAT_TOPIC,))
+            self._start_loop_bag(
+                report_dir,
+                extra_topics=(SEAT_TOPIC,),
+                message_topics=TOOL_BAG_MESSAGES,
+                expected_silent=(SEAT_TOPIC,),
+            )
             start = self._arm_joint_positions()
             result = execute_task(
                 self._changer,
@@ -3689,7 +3804,11 @@ class FakePrintHead(Node):
             self._approach_errors = []
             self._seat_errors = []
             self._activate_arm("left")
-            self._start_loop_bag(report_dir, extra_topics=(SEAT_TOPIC,))
+            self._start_loop_bag(
+                report_dir,
+                extra_topics=(SEAT_TOPIC,),
+                message_topics=SEAT_BAG_MESSAGES,
+            )
             result = execute_swap(
                 self._changer,
                 "left",
@@ -3768,7 +3887,11 @@ class FakePrintHead(Node):
             self._approach_errors = []
             self._seat_errors = []
             self._activate_arm("left")
-            self._start_loop_bag(report_dir, extra_topics=(SEAT_TOPIC,))
+            self._start_loop_bag(
+                report_dir,
+                extra_topics=(SEAT_TOPIC,),
+                message_topics=SEAT_BAG_MESSAGES,
+            )
             result = execute_swap(
                 self._changer,
                 "left",
@@ -3836,6 +3959,8 @@ class FakePrintHead(Node):
                 report_dir,
                 extra_topics=(SEAT_TOPIC,),
                 bag_name=follow_dir_name,
+                message_topics=TOOL_BAG_MESSAGES,
+                expected_silent=(SEAT_TOPIC,),
             )
             start = self._arm_joint_positions()
             result = execute_task(
@@ -3915,6 +4040,7 @@ class FakePrintHead(Node):
                 "reason=none simulated=true"
             )
         self._functional_pub.publish(out)
+        self._note_bag_message(FUNCTIONAL_RESULT_TOPIC)
 
     def _on_functional_result(self, msg):
         self._functional_seen = msg.data
@@ -3926,6 +4052,7 @@ class FakePrintHead(Node):
             msg = Float64()
             msg.data = float(self._solder_temp_c)
             self._solder_temp_pub.publish(msg)
+            self._note_bag_message(TEMP_TOPIC)
             self._spin(0.05)
             if self._solder_temp_seen is not None:
                 return float(self._solder_temp_seen)
@@ -3937,6 +4064,7 @@ class FakePrintHead(Node):
         msg.data = "probe"
         for _attempt in range(5):
             self._probe_pub.publish(msg)
+            self._note_bag_message(FUNCTIONAL_TRIGGER_TOPIC)
             self._spin(0.05)
             if self._functional_seen is not None:
                 return self._functional_seen
@@ -4538,15 +4666,27 @@ class FakePrintHead(Node):
             self._loop_goals = 0
             self._count_loop_goals = True
             self._activate_arm("left")
-            self._start_loop_bag(
-                report_dir,
-                extra_topics=(
-                    SEAT_TOPIC,
-                    TEMP_TOPIC,
-                    FUNCTIONAL_TRIGGER_TOPIC,
-                    FUNCTIONAL_RESULT_TOPIC,
-                ),
+            extra = (
+                SEAT_TOPIC,
+                TEMP_TOPIC,
+                FUNCTIONAL_TRIGGER_TOPIC,
+                FUNCTIONAL_RESULT_TOPIC,
             )
+            if check == "V":
+                # The functional-test stage does not run. Those topics stay
+                # subscribed and the result count must stay 0.
+                self._start_loop_bag(
+                    report_dir,
+                    extra_topics=extra,
+                    message_topics=V_BAG_MESSAGES,
+                    expected_silent=(FUNCTIONAL_TRIGGER_TOPIC, FUNCTIONAL_RESULT_TOPIC),
+                )
+            else:
+                self._start_loop_bag(
+                    report_dir,
+                    extra_topics=extra,
+                    message_topics=PIPELINE_BAG_MESSAGES,
+                )
             started = time.monotonic()
 
             def perform(name):
