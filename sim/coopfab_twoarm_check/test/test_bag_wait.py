@@ -5,6 +5,7 @@ import unittest
 
 from coopfab_twoarm_check.bag_wait import (
     BagWaitError,
+    closed_mcap_segments,
     topics_awaiting_message,
     wait_for_joint_arms,
     wait_for_messages,
@@ -97,6 +98,20 @@ class BagWaitTests(unittest.TestCase):
         self.assertEqual(caught.exception.missing, ("/joint_states (right arm)",))
         self.assertIn("no message on /joint_states (right arm)", message)
         self.assertNotIn("left arm", message)
+
+    def test_follow_up_directory_names_the_split_files(self):
+        names = [f"follow_up_bag_{index}.mcap" for index in range(3)]
+        names.append("bag_0.mcap")
+        closed = closed_mcap_segments("/tmp/run/follow_up_bag", names)
+        self.assertEqual(
+            closed,
+            ["follow_up_bag_0.mcap", "follow_up_bag_1.mcap"],
+        )
+        self.assertEqual(closed_mcap_segments("/tmp/run/bag", ["bag_0.mcap"]), [])
+        self.assertEqual(
+            closed_mcap_segments("/tmp/run/bag", ["bag_0.mcap", "bag_1.mcap"]),
+            ["bag_0.mcap"],
+        )
 
     def test_both_arm_names_end_the_joint_wait(self):
         now, sleep = _clock(1.0)

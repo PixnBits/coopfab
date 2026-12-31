@@ -15,6 +15,7 @@ span sample. ``wait_for_joint_arms`` stays open until each arm prefix
 has been seen, and names the arm that never arrived.
 """
 
+import os
 import re
 import shutil
 
@@ -133,6 +134,26 @@ def wait_for_messages(
         if now() >= deadline:
             raise BagWaitError(missing, "message", "")
         sleep(min(0.2, max(0.0, deadline - now())))
+
+
+def closed_mcap_segments(bag_dir, names):
+    """Finished segment filenames. The highest index is still open.
+
+    rosbag2 names each piece ``<directory>_<index>.mcap``. A bag written
+    to ``follow_up_bag/`` is ``follow_up_bag_0.mcap``, not ``bag_0.mcap``.
+    """
+    prefix = os.path.basename(os.path.normpath(bag_dir or "")) + "_"
+    numbered = []
+    for name in names or ():
+        if not (isinstance(name, str) and name.startswith(prefix) and name.endswith(".mcap")):
+            continue
+        stem = name[len(prefix):-5]
+        if stem.isdigit():
+            numbered.append((int(stem), name))
+    numbered.sort()
+    if len(numbered) < 2:
+        return []
+    return [name for _index, name in numbered[:-1]]
 
 
 def missing_joint_arms(names, arms=JOINT_SPAN_ARMS):

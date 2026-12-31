@@ -191,6 +191,7 @@ from coopfab_twoarm_check.toolpath import (
     with_exact_joint_goal,
 )
 from coopfab_twoarm_check.bag_wait import (
+    closed_mcap_segments,
     recorder_command,
     wait_for_joint_arms,
     wait_for_messages,
@@ -1458,41 +1459,34 @@ class FakePrintHead(Node):
             sleep=self._bag_sleep,
             poll_exited=self._loop_bag_exited,
         )
-        if message_topics:
-            self._open_bag_witnesses()
         if require_joint_arms:
             # Both arms must already be in this bag before the refusal or
             # rejection. The second joint_state_broadcaster can match the
             # recorder after the first sample, and a short check used to
-            # stop before that sample existed.
+            # stop before that sample existed. Witnesses stay closed until
+            # this returns, so a timeout does not also wait for print_status.
             wait_for_joint_arms(
                 self._closed_bag_joint_names,
                 now=time.monotonic,
                 sleep=self._bag_sleep,
                 poll_exited=self._loop_bag_exited,
             )
+        if message_topics:
+            self._open_bag_witnesses()
 
     def _closed_mcap_paths(self):
         """Segments rosbag2 has finished. The highest index is still open."""
         bag_dir = getattr(self, "_loop_bag_dir", None)
         if not bag_dir or not os.path.isdir(bag_dir):
             return []
-        numbered = []
         try:
             names = os.listdir(bag_dir)
         except OSError:
             return []
-        for name in names:
-            if not (name.startswith("bag_") and name.endswith(".mcap")):
-                continue
-            stem = name[4:-5]
-            if not stem.isdigit():
-                continue
-            numbered.append((int(stem), os.path.join(bag_dir, name)))
-        numbered.sort()
-        if len(numbered) < 2:
-            return []
-        return [path for _index, path in numbered[:-1]]
+        return [
+            os.path.join(bag_dir, name)
+            for name in closed_mcap_segments(bag_dir, names)
+        ]
 
     def _closed_bag_joint_names(self):
         found = []
