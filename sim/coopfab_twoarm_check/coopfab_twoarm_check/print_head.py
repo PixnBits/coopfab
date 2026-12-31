@@ -19,8 +19,10 @@ arm's FollowJointTrajectory goal. Commanded motion then stops.
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import traceback
 
@@ -190,6 +192,7 @@ from coopfab_twoarm_check.toolpath import (
 )
 from coopfab_twoarm_check.bag_wait import (
     recorder_command,
+    wait_for_joint_arms,
     wait_for_messages,
     wait_for_subscriptions,
 )
@@ -199,6 +202,39 @@ from coopfab_twoarm_check.bag_wait import (
 # not required. Check V passes the functional-test topics as silent
 # because that stage does not run and the result count must stay 0.
 SPAN_BAG_MESSAGES = ("/joint_states",)
+# Enough for SequentialReader to open one finished segment. The hash and
+# QoS are not checked against the mcap; the topic type is.
+_JOINT_SEGMENT_METADATA = """\
+rosbag2_bagfile_information:
+  version: 9
+  storage_identifier: mcap
+  duration:
+    nanoseconds: 1
+  starting_time:
+    nanoseconds_since_epoch: 0
+  message_count: 1
+  topics_with_message_count:
+    - topic_metadata:
+        name: /joint_states
+        type: sensor_msgs/msg/JointState
+        serialization_format: cdr
+        offered_qos_profiles: []
+        type_description_hash: ""
+      message_count: 1
+  compression_format: ""
+  compression_mode: ""
+  relative_file_paths:
+    - bag_0.mcap
+  files:
+    - path: bag_0.mcap
+      starting_time:
+        nanoseconds_since_epoch: 0
+      duration:
+        nanoseconds: 1
+      message_count: 1
+  custom_data: ~
+  ros_distro: jazzy
+"""
 PRINT_BAG_MESSAGES = (
     "/joint_states",
     DEPOSITED_TOPIC,
@@ -1344,6 +1380,7 @@ class FakePrintHead(Node):
         bag_name="bag",
         message_topics=(),
         expected_silent=(),
+        require_joint_arms=False,
     ):
         bag_dir = os.path.join(report_dir, bag_name)
         qos_path = os.path.join(report_dir, f"{bag_name}_qos.yaml")
@@ -1386,23 +1423,28 @@ class FakePrintHead(Node):
         self._bag_silent = tuple(expected_silent)
         self._bag_counts = None
         self._bag_witnesses = []
+        self._bag_arm_cache = {}
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        record_argv = [
+            "ros2",
+            "bag",
+            "record",
+            "-s",
+            "mcap",
+            "-o",
+            bag_dir,
+            "--qos-profile-overrides-path",
+            qos_path,
+        ]
+        if require_joint_arms:
+            # A finished segment can be read while the recorder keeps going.
+            # Cache 0 puts each sample in that segment instead of holding it
+            # until the process exits. The split is wall time, not a budget.
+            record_argv += ["--max-bag-duration", "1", "--max-cache-size", "0"]
+        record_argv += topics
         self._loop_bag = subprocess.Popen(
-            recorder_command(
-                [
-                    "ros2",
-                    "bag",
-                    "record",
-                    "-s",
-                    "mcap",
-                    "-o",
-                    bag_dir,
-                    "--qos-profile-overrides-path",
-                    qos_path,
-                    *topics,
-                ]
-            ),
+            recorder_command(record_argv),
             stdout=self._loop_bag_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -1418,6 +1460,108 @@ class FakePrintHead(Node):
         )
         if message_topics:
             self._open_bag_witnesses()
+        if require_joint_arms:
+            # Both arms must already be in this bag before the refusal or
+            # rejection. The second joint_state_broadcaster can match the
+            # recorder after the first sample, and a short check used to
+            # stop before that sample existed.
+            wait_for_joint_arms(
+                self._closed_bag_joint_names,
+                now=time.monotonic,
+                sleep=self._bag_sleep,
+                poll_exited=self._loop_bag_exited,
+            )
+
+    def _closed_mcap_paths(self):
+        """Segments rosbag2 has finished. The highest index is still open."""
+        bag_dir = getattr(self, "_loop_bag_dir", None)
+        if not bag_dir or not os.path.isdir(bag_dir):
+            return []
+        numbered = []
+        try:
+            names = os.listdir(bag_dir)
+        except OSError:
+            return []
+        for name in names:
+            if not (name.startswith("bag_") and name.endswith(".mcap")):
+                continue
+            stem = name[4:-5]
+            if not stem.isdigit():
+                continue
+            numbered.append((int(stem), os.path.join(bag_dir, name)))
+        numbered.sort()
+        if len(numbered) < 2:
+            return []
+        return [path for _index, path in numbered[:-1]]
+
+    def _closed_bag_joint_names(self):
+        found = []
+        cache = getattr(self, "_bag_arm_cache", None)
+        if cache is None:
+            cache = {}
+            self._bag_arm_cache = cache
+        for path in self._closed_mcap_paths():
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            key = (path, size)
+            if key not in cache:
+                names = self._joint_names_in_mcap(path)
+                if names is None:
+                    continue
+                cache[key] = names
+            found.extend(cache[key])
+        return found
+
+    def _mcap_has_footer(self, path):
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() < 8:
+                    return False
+                handle.seek(-8, os.SEEK_END)
+                return handle.read(8) == b"\x89MCAP0\r\n"
+        except OSError:
+            return False
+
+    def _joint_names_in_mcap(self, path):
+        """Joint names on ``/joint_states`` in one finished segment.
+
+        Returns None while the segment has no footer. An empty list means
+        the segment closed with no joint sample. Planning-scene payloads
+        also contain joint names, so the topic is filtered.
+        """
+        if not self._mcap_has_footer(path):
+            return None
+        import rosbag2_py
+        from rclpy.serialization import deserialize_message
+
+        temp_dir = tempfile.mkdtemp(prefix="coopfab-bag-arm-")
+        try:
+            shutil.copyfile(path, os.path.join(temp_dir, "bag_0.mcap"))
+            with open(os.path.join(temp_dir, "metadata.yaml"), "w", encoding="utf-8") as handle:
+                handle.write(_JOINT_SEGMENT_METADATA)
+            reader = rosbag2_py.SequentialReader()
+            reader.open(
+                rosbag2_py.StorageOptions(uri=temp_dir, storage_id="mcap"),
+                rosbag2_py.ConverterOptions(
+                    input_serialization_format="cdr",
+                    output_serialization_format="cdr",
+                ),
+            )
+            names = []
+            while reader.has_next():
+                topic, data, _stamp = reader.read_next()
+                if topic != "/joint_states":
+                    continue
+                if not isinstance(data, (bytes, bytearray)):
+                    data = bytes(data)
+                msg = deserialize_message(data, JointState)
+                names.extend(msg.name)
+            return names
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def _stop_loop_bag(self):
         proc = getattr(self, "_loop_bag", None)
@@ -1813,7 +1957,11 @@ class FakePrintHead(Node):
         start_joints = None
         try:
             messages = PRINT_BAG_MESSAGES if mode == "i" else SPAN_BAG_MESSAGES
-            self._start_loop_bag(report_dir, message_topics=messages)
+            self._start_loop_bag(
+                report_dir,
+                message_topics=messages,
+                require_joint_arms=(mode == "j"),
+            )
             self._spin(0.3)
             if mode == "j":
                 start_joints = self._arm_joint_positions()
@@ -2163,7 +2311,11 @@ class FakePrintHead(Node):
         os.makedirs(report_dir, exist_ok=True)
         self._reset_coop_run("n")
         try:
-            self._start_loop_bag(report_dir, message_topics=SPAN_BAG_MESSAGES)
+            self._start_loop_bag(
+                report_dir,
+                message_topics=SPAN_BAG_MESSAGES,
+                require_joint_arms=True,
+            )
             start = self._arm_joint_positions()
             right = self._nozzle("right")
             if in_band(right):
@@ -2753,7 +2905,11 @@ class FakePrintHead(Node):
         part = nominal_part()
         support = part["support_m"]
         try:
-            self._start_loop_bag(report_dir, message_topics=SPAN_BAG_MESSAGES)
+            self._start_loop_bag(
+                report_dir,
+                message_topics=SPAN_BAG_MESSAGES,
+                require_joint_arms=True,
+            )
             start = self._arm_joint_positions()
             point = self._measured_tcp("right")
             if point is None:
@@ -3648,6 +3804,7 @@ class FakePrintHead(Node):
                 extra_topics=(SEAT_TOPIC,),
                 message_topics=TOOL_BAG_MESSAGES,
                 expected_silent=(SEAT_TOPIC,),
+                require_joint_arms=True,
             )
             start = self._arm_joint_positions()
             result = execute_task(
@@ -3961,6 +4118,7 @@ class FakePrintHead(Node):
                 bag_name=follow_dir_name,
                 message_topics=TOOL_BAG_MESSAGES,
                 expected_silent=(SEAT_TOPIC,),
+                require_joint_arms=True,
             )
             start = self._arm_joint_positions()
             result = execute_task(

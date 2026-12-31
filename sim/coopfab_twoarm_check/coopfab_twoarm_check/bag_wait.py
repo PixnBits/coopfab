@@ -9,6 +9,10 @@ lost ``/coopfab/print_status`` that way.
 ``expected_silent`` topics must be subscribed with the others, and must
 not be required to carry a message. Check V records the functional-test
 topics and asserts that the result count stays 0.
+
+``/joint_states`` has one publisher per arm. One message is not a
+span sample. ``wait_for_joint_arms`` stays open until each arm prefix
+has been seen, and names the arm that never arrived.
 """
 
 import re
@@ -18,6 +22,8 @@ _SUBSCRIBED = re.compile(r"Subscribed to topic '([^']+)'")
 
 SUBSCRIBE_TIMEOUT_S = 30.0
 MESSAGE_TIMEOUT_S = 30.0
+# Two joint_state_broadcasters. A span bag needs one sample from each.
+JOINT_SPAN_ARMS = ("left", "right")
 
 
 class BagWaitError(RuntimeError):
@@ -124,6 +130,52 @@ def wait_for_messages(
             return counts
         if poll_exited():
             raise BagWaitError(missing, "exited-message", "")
+        if now() >= deadline:
+            raise BagWaitError(missing, "message", "")
+        sleep(min(0.2, max(0.0, deadline - now())))
+
+
+def missing_joint_arms(names, arms=JOINT_SPAN_ARMS):
+    """Arm prefixes that have not appeared in any joint name."""
+    seen = set()
+    for name in names or ():
+        if not isinstance(name, str):
+            continue
+        for arm in arms:
+            if name.startswith(arm + "_"):
+                seen.add(arm)
+    return [arm for arm in arms if arm not in seen]
+
+
+def _joint_arm_tokens(arms, topic="/joint_states"):
+    return tuple(f"{topic} ({arm} arm)" for arm in arms)
+
+
+def wait_for_joint_arms(
+    read_names,
+    *,
+    now,
+    sleep,
+    poll_exited,
+    timeout_s=MESSAGE_TIMEOUT_S,
+    arms=JOINT_SPAN_ARMS,
+    topic="/joint_states",
+):
+    """Block until ``read_names`` has seen every arm, or raise ``BagWaitError``.
+
+    ``read_names`` returns joint names the recorder has already written.
+    The node's own subscription is not that source: it can see both arms
+    while the bag still holds only one publisher.
+    """
+    deadline = now() + float(timeout_s)
+    while True:
+        names = list(read_names() or [])
+        missing_arms = missing_joint_arms(names, arms)
+        if not missing_arms:
+            return names
+        missing = _joint_arm_tokens(missing_arms, topic)
+        if poll_exited():
+            raise BagWaitError(missing, "exited-message")
         if now() >= deadline:
             raise BagWaitError(missing, "message", "")
         sleep(min(0.2, max(0.0, deadline - now())))

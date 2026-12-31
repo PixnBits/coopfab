@@ -6,6 +6,7 @@ import unittest
 from coopfab_twoarm_check.bag_wait import (
     BagWaitError,
     topics_awaiting_message,
+    wait_for_joint_arms,
     wait_for_messages,
     wait_for_subscriptions,
 )
@@ -76,6 +77,38 @@ class BagWaitTests(unittest.TestCase):
             timeout_s=0.5,
             expected_silent=("/coopfab/functional_test",),
         )
+
+    def test_left_only_joint_samples_time_out_naming_the_arm(self):
+        now, sleep = _clock(1.0)
+        with self.assertRaises(BagWaitError) as caught:
+            wait_for_joint_arms(
+                lambda: (
+                    "left_shoulder_pan_joint",
+                    "left_elbow_flex_joint",
+                    "left_wrist_roll_joint",
+                ),
+                now=now,
+                sleep=sleep,
+                poll_exited=lambda: False,
+                timeout_s=0.5,
+            )
+        message = str(caught.exception)
+        self.assertEqual(caught.exception.reason, "message")
+        self.assertEqual(caught.exception.missing, ("/joint_states (right arm)",))
+        self.assertIn("no message on /joint_states (right arm)", message)
+        self.assertNotIn("left arm", message)
+
+    def test_both_arm_names_end_the_joint_wait(self):
+        now, sleep = _clock(1.0)
+        seen = wait_for_joint_arms(
+            lambda: ("left_shoulder_pan_joint", "right_shoulder_pan_joint"),
+            now=now,
+            sleep=sleep,
+            poll_exited=lambda: False,
+            timeout_s=0.5,
+        )
+        self.assertIn("left_shoulder_pan_joint", seen)
+        self.assertIn("right_shoulder_pan_joint", seen)
 
 
 if __name__ == "__main__":
