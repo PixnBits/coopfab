@@ -27,6 +27,8 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import TransformStamped, Twist, TwistStamped
+from lifecycle_msgs.msg import State
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
 from rclpy.action import ActionClient
@@ -34,7 +36,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
-from tf2_ros import TransformBroadcaster
+from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from coopfab_twoarm_check.floor_geom import (
@@ -69,6 +71,13 @@ from coopfab_twoarm_check.floor_geom import (
     yaw_of_quat,
 )
 from coopfab_twoarm_check.bag_wait import recorder_command, wait_for_messages, wait_for_subscriptions
+from coopfab_twoarm_check.floor_ready import (
+    NAV_LIFECYCLE_NODES,
+    NAV_READY_TIMEOUT_S,
+    missing_nav_readiness,
+    nav_readiness_error,
+    tf_stamp_is_current,
+)
 from coopfab_twoarm_check.loop import read_commit
 
 COMMAND_TOPIC = "/coopfab/floor_command"
@@ -138,6 +147,9 @@ class FloorCoordinator(Node):
         self._arm_handle = None
         self._base_logged = False
         self._gz_node = None
+        self._nav_block = None
+        self._life_pending = {}
+        self._life_active = {name: False for name in NAV_LIFECYCLE_NODES}
 
         self._status = self.create_publisher(String, STATUS_TOPIC, STATUS_QOS)
         self._cmd = self.create_publisher(TwistStamped, BASE_CMD_TOPIC, 10)
@@ -150,6 +162,15 @@ class FloorCoordinator(Node):
         self._nav = ActionClient(self, NavigateToPose, NAV_ACTION)
         self._arm = ActionClient(self, FollowJointTrajectory, ARM_ACTION)
         self._tf = TransformBroadcaster(self)
+        # The node already spin_once's itself. A second spin thread would
+        # race that loop. The listener is how this process sees map->odom
+        # and odom->base_link, including its own broadcasts.
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=False)
+        self._life_clients = {
+            name: self.create_client(GetState, f"/{name}/get_state")
+            for name in NAV_LIFECYCLE_NODES
+        }
         self.create_timer(0.05, self._on_gate)
         self.create_timer(0.05, self._on_tf)
 
@@ -478,7 +499,7 @@ class FloorCoordinator(Node):
         station = self._job["stations"][0]
         self._publish("X station=0 phase=navigating")
         if not self._navigate(station["pose"]):
-            report = self._blank("X", False, "navigation")
+            report = self._blank("X", False, self._nav_block or "navigation")
             report["failed_station"] = 0
             return report
         settle = self._settle()
@@ -553,7 +574,12 @@ class FloorCoordinator(Node):
             "arm_stopped": False,
         }
         if not self._navigate(station["pose"]):
-            return {"ok": False, "reason": "navigation", "record": record, "deposits": []}
+            return {
+                "ok": False,
+                "reason": self._nav_block or "navigation",
+                "record": record,
+                "deposits": [],
+            }
         record["nav_pass"] = True
         settle = self._settle()
         if settle is None:
@@ -602,8 +628,79 @@ class FloorCoordinator(Node):
             rclpy.spin_once(self, timeout_sec=0.02)
         self._on_tf()
 
+    def _link_current(self, parent, child):
+        """True when parent->child is in the buffer at the current sim time.
+
+        Time() is the latest sample. A missing frame raises, which is the
+        map-frame failure. The age check uses the existing 2 s tolerance so
+        a stamp a few milliseconds behind now still counts as current.
+        """
+        try:
+            stamped = self._tf_buffer.lookup_transform(parent, child, rclpy.time.Time())
+        except Exception:
+            return False
+        stamp = stamped.header.stamp
+        stamp_s = float(stamp.sec) + float(stamp.nanosec) * 1e-9
+        return tf_stamp_is_current(stamp_s, self._now())
+
+    def _refresh_lifecycle(self):
+        """Poll get_state. Keep the last completed reply while one is in flight."""
+        for name, client in self._life_clients.items():
+            pending = self._life_pending.get(name)
+            if pending is not None and pending.done():
+                self._life_pending[name] = None
+                if pending.exception() is None:
+                    result = pending.result()
+                    self._life_active[name] = (
+                        result is not None
+                        and int(result.current_state.id) == State.PRIMARY_STATE_ACTIVE
+                    )
+            if self._life_pending.get(name) is None and client.service_is_ready():
+                self._life_pending[name] = client.call_async(GetState.Request())
+
+    def _nav_gaps(self):
+        active = {name for name, ready in self._life_active.items() if ready}
+        return missing_nav_readiness(
+            map_odom=self._link_current("map", "odom"),
+            odom_base=self._link_current("odom", "base_link"),
+            active=active,
+            localization_published=self._gz is not None,
+        )
+
+    def _wait_nav_ready(self):
+        """Poll until the chain, the nodes, and localization are ready.
+
+        Returns None when they are, or an error that names the gaps. The
+        spin receives TF and lifecycle replies. It is not a sleep before a
+        goal, and a failed goal is not sent again.
+        """
+        deadline = time.monotonic() + NAV_READY_TIMEOUT_S
+        announced = None
+        gaps = self._nav_gaps()
+        while rclpy.ok():
+            self._on_tf()
+            self._refresh_lifecycle()
+            gaps = self._nav_gaps()
+            if not gaps:
+                return None
+            text = ", ".join(gaps)
+            if text != announced:
+                self.get_logger().info(f"waiting for nav readiness; missing {text}")
+                announced = text
+            if time.monotonic() >= deadline:
+                break
+            rclpy.spin_once(self, timeout_sec=0.05)
+        return nav_readiness_error(gaps)
+
     def _navigate(self, pose):
         self._phase = "navigating"
+        self._nav_block = None
+        error = self._wait_nav_ready()
+        if error is not None:
+            self._nav_block = error
+            self.get_logger().error(error)
+            self._phase = "idle"
+            return False
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = "map"
         goal.pose.pose.position.x = float(pose[0])
@@ -614,45 +711,30 @@ class FloorCoordinator(Node):
         goal.pose.pose.orientation.y = quat[1]
         goal.pose.pose.orientation.z = quat[2]
         goal.pose.pose.orientation.w = quat[3]
-        # server_is_ready() is true while bt_navigator is still inactive.
-        # A goal sent in that window is rejected. An accepted goal can also
-        # abort immediately when map->odom is older than the tolerance.
-        # Retry both. A long failure is not retried.
-        for _attempt in range(3):
-            self._fresh_map_tf()
-            deadline = time.monotonic() + 30.0
+        # One send. A reject, a timeout, or any result other than success
+        # fails the check. Do not send the goal again.
+        self._fresh_map_tf()
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        try:
+            send = self._nav.send_goal_async(goal)
+            handle = self._wait_future(send, 5.0, "nav goal was not acknowledged")
+        except TimeoutError:
             handle = None
-            while time.monotonic() < deadline and rclpy.ok():
-                goal.pose.header.stamp = self.get_clock().now().to_msg()
-                try:
-                    send = self._nav.send_goal_async(goal)
-                    handle = self._wait_future(send, 5.0, "nav goal was not acknowledged")
-                except TimeoutError:
-                    handle = None
-                if handle is not None and handle.accepted:
-                    break
-                self.get_logger().info("nav goal not accepted; waiting for bt_navigator")
-                wall_end = time.monotonic() + 0.5
-                while time.monotonic() < wall_end and rclpy.ok():
-                    rclpy.spin_once(self, timeout_sec=0.05)
-                handle = None
-            if handle is None or not handle.accepted:
-                self._phase = "idle"
-                return False
-            result_future = handle.get_result_async()
-            started = time.monotonic()
-            try:
-                wrapped = self._wait_future(result_future, 120.0, "nav timed out")
-            except TimeoutError:
-                self._phase = "idle"
-                return False
-            if wrapped is not None and int(wrapped.status) == GoalStatus.STATUS_SUCCEEDED:
-                self._phase = "settling"
-                return True
-            if time.monotonic() - started > 3.0:
-                self._phase = "idle"
-                return False
-            self.get_logger().info("nav aborted before the base moved; retrying")
+        if handle is None or not handle.accepted:
+            self.get_logger().error("nav goal rejected after readiness")
+            self._phase = "idle"
+            return False
+        result_future = handle.get_result_async()
+        try:
+            wrapped = self._wait_future(result_future, 120.0, "nav timed out")
+        except TimeoutError:
+            self.get_logger().error("nav goal timed out after readiness")
+            self._phase = "idle"
+            return False
+        if wrapped is not None and int(wrapped.status) == GoalStatus.STATUS_SUCCEEDED:
+            self._phase = "settling"
+            return True
+        self.get_logger().error("nav goal failed after readiness")
         self._phase = "idle"
         return False
 
