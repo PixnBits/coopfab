@@ -125,3 +125,17 @@ The image sets `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, so DDS stays on loopba
 `colcon` runs in `/ws`. The bag is `artifacts/bag_<timestamp>/` inside the repo (`COOPFAB_ROOT`, default `/ws/src/coopfab`). `artifacts/` is gitignored. Colcon logs are copied to `artifacts/logs/`.
 
 MoveIt and ros2_control can take tens of seconds to start. The launch test waits up to 180 s for the controllers and the MoveIt services.
+
+## Mobile floor print (simulated)
+
+Checks W, X, and Y run in `launch/headless_floor.launch.py`, not in the dual-arm launches. Mock bringup stays the default. Checks A–V and their budgets are unchanged.
+
+One `left_` SO-101 is fixed on a placeholder diff-drive chassis (`base_model: placeholder_diff_drive`). It is not a TurtleBot. `arm_mount` is at `(0.16, 0, 0.10)` m in `base_link`. The wheels are 0.05 m radius, 0.24 m apart. A 0.02 m caster sits at `(-0.12, 0, -0.03)` m. The nozzle TCP stays the placeholder `0 0 0.01` m frame. Upstream arm inertials are not edited. There is no camera and no filament model. Arm collision tags are removed on the Gazebo spawn string so the gripper mesh does not hit the floor bead. The chassis, wheels, and caster still collide.
+
+Nav2 uses a static 5 m map. There is no SLAM and no lidar. `map` to `odom` is the simulated correction from the Gazebo base pose and wheel odometry. The print datum is a separate simulated floor marker: the Gazebo pose written in the station frame, plus an optional bias. It is not a camera. Deposited paths and seam joins use that Gazebo pose times nozzle FK, in the world frame.
+
+The script path is longer than twice the arm's static reach from the print seed and is split across three stations with overlap. The base gate is the only publisher to `mobile_base_controller/cmd_vel`. It forwards Nav2 only while navigating and publishes zero twist while the arm approaches, extrudes, or lifts.
+
+W completes every station, checks each seam against the sim-derived seam gate, and requires zero base motion during extrusion. X navigates to the first station, then adds a bias above the localization gate and refuses that segment before any arm trajectory. The launch test proves the refusal with the `/joint_states` span over that window, live and in the bag. `arm_goals=0` is recorded and is not the proof. Y publishes a base twist during the first segment. The gate does not forward it, the arm goal is cancelled, later stations do not run, and the report is `pass: false` with `reason: base_motion_while_printing`.
+
+The gates in `floor_geom.py` are sim-derived from one Gazebo run of this cell, taken while wider collection gates were still in force. Worst-station tracking was peak 0.530 mm and RMS 0.083 mm. Both seams were 0.042 mm. The base did not move while extruding. The frozen gates are peak 2 mm, RMS 1 mm, and seam 1 mm: twice the tracking error, rounded up, with extra room because those errors sit on the numerical floor. Stillness is 5 mm and 0.02 rad so a zero measurement is not a float-noise failure. The unbiased marker matched the Gazebo pose, so the localization gates are 10 mm and 0.05 rad. Check X adds 0.20 m on top of the xy gate. The 0.01 rad no-motion gate is unchanged. None of these is a hardware spec. The chassis, mount, caster, and print height are placeholder geometry.

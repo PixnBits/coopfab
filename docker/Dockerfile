@@ -207,6 +207,23 @@ slic3r --version
 rm -rf /var/lib/apt/lists/*
 EOF
 
+# Phase 6 slice 1: Nav2 and the ros2_control diff-drive controller.
+# Versions are the 2026-11-16 Jazzy snapshot. navigation2 pulls the
+# planner, controller, behavior, BT, map, and lifecycle packages.
+# nav2-bringup is not installed: it Depends on slam-toolbox and the
+# turtlebot3/4 minimal sims, and this slice uses a static map and a
+# placeholder base instead. No camera packages.
+RUN <<'EOF'
+set -eux
+apt-get update
+apt-get install -y --no-install-recommends \
+        ros-jazzy-navigation2=1.3.14-1noble.20261109.092756 \
+        ros-jazzy-diff-drive-controller=4.43.1-1noble.20261105.141205
+test "$(dpkg-query -W -f '${Version}' ros-jazzy-navigation2)" = "1.3.14-1noble.20261109.092756"
+test "$(dpkg-query -W -f '${Version}' ros-jazzy-diff-drive-controller)" = "4.43.1-1noble.20261105.141205"
+rm -rf /var/lib/apt/lists/*
+EOF
+
 RUN mkdir -m 777 /ws
 
 WORKDIR /ws
