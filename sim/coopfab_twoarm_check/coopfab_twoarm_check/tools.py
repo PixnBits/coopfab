@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Placeholder tool dock and the left-arm tool-changer state machine.
 
-The two tools are labelled placeholders. Their TCP offsets and boxes are
+The tools are labelled placeholders. Their TCP offsets and boxes are
 not measured hardware, and this module does not invent a mass or edit an
 upstream link inertial. The dock rack is a planning-scene box outside the
-shared print band.
+shared print band. ``soldering_iron`` is a third placeholder on its own
+pad so the gripper and print-head rack is not resized.
 
 Motion stays behind the callbacks in ``execute_swap`` and ``execute_task``.
 A refused task returns before ``move`` is called.
@@ -29,7 +30,8 @@ PLACEHOLDER_NOTE = (
 
 # Metres, in gripper_frame. gripper matches the existing nozzle placeholder
 # (urdf nozzle_tcp_joint z = 0.01). print_head is a longer placeholder on
-# the same axis so the two TCP offsets are distinct.
+# the same axis. soldering_iron sits between them so the three TCP offsets
+# and the three boxes are distinct. None of these is a measured tool.
 TOOLS = {
     "gripper": {
         "label": "placeholder",
@@ -41,6 +43,12 @@ TOOLS = {
         "label": "placeholder",
         "tcp_offset_m": (0.0, 0.0, 0.030),
         "box_m": (0.010, 0.010, 0.028),
+        "note": PLACEHOLDER_NOTE,
+    },
+    "soldering_iron": {
+        "label": "placeholder",
+        "tcp_offset_m": (0.0, 0.0, 0.020),
+        "box_m": (0.006, 0.006, 0.022),
         "note": PLACEHOLDER_NOTE,
     },
 }
@@ -139,6 +147,106 @@ def tool_tip(origin, quaternion, offset):
 
 def approach_of(tip, lift=DOCK_LIFT_M):
     return (float(tip[0]), float(tip[1]), float(tip[2]) + float(lift))
+
+
+# Half the 22 mm iron box, plus a millimetre. The approach may come
+# closer to the seat only once the tip is above this.
+IRON_BODY_ABOVE_SEAT_M = 0.012
+
+
+def _horiz(a, b):
+    return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
+
+
+def _point(point):
+    return (float(point[0]), float(point[1]), float(point[2]))
+
+
+def _dedupe_points(points):
+    kept = []
+    for point in points:
+        point = _point(point)
+        if kept and _horiz(kept[-1], point) < 1e-4 and abs(kept[-1][2] - point[2]) < 1e-4:
+            continue
+        kept.append(point)
+    return kept
+
+
+def route_clears_iron(points, seat_tip, body_above_m=IRON_BODY_ABOVE_SEAT_M):
+    """True when the tip does not close on the iron until it is above the body.
+
+    A straight climb from a nearby bay seat passes through the iron. The
+    jaw then meets ``tool_soldering_iron``. This is a geometric filter,
+    not a collision checker and not a budget.
+    """
+    if len(points) < 2:
+        return False
+    ceiling = float(seat_tip[2]) + float(body_above_m)
+    start_h = _horiz(points[0], seat_tip)
+    limit = max(0.0, start_h - 1e-4)
+    for start, end in zip(points, points[1:]):
+        for step in range(0, 11):
+            fraction = step / 10.0
+            point = tuple(
+                float(start[index]) + fraction * (float(end[index]) - float(start[index]))
+                for index in range(3)
+            )
+            if float(point[2]) >= ceiling:
+                continue
+            if _horiz(point, seat_tip) < limit:
+                return False
+    return True
+
+
+def iron_clearance_routes(start_tip, approach_tip, seat_tip):
+    """Polylines from ``start_tip`` to ``approach_tip`` that stay off the iron.
+
+    Each route rises beside the seat, slides in only once it is above the
+    body, then drops to the stored approach. Points outside the left
+    workspace or inside the print band are dropped. The caller still
+    collision-checks the joint path.
+    """
+    start = _point(start_tip)
+    approach = _point(approach_tip)
+    seat = _point(seat_tip)
+    hx = start[0] - seat[0]
+    hy = start[1] - seat[1]
+    norm = math.hypot(hx, hy)
+    if norm < 1e-6:
+        ux, uy = 0.0, -1.0
+    else:
+        ux, uy = hx / norm, hy / norm
+    px, py = -uy, ux
+    offsets = (
+        (0.0, 0.0),
+        (ux * 0.02, uy * 0.02),
+        (ux * 0.04, uy * 0.04),
+        (px * 0.03, py * 0.03),
+        (-px * 0.03, -py * 0.03),
+        (ux * 0.02 + px * 0.02, uy * 0.02 + py * 0.02),
+    )
+    rises = (0.02, 0.01, 0.0, 0.03)
+    routes = []
+    seen = set()
+    for ox, oy in offsets:
+        for rise in rises:
+            high = min(0.35, max(approach[2] + float(rise), seat[2] + 0.02))
+            if high + 1e-9 < approach[2]:
+                continue
+            aside = (start[0] + ox, start[1] + oy, start[2])
+            aside_high = (aside[0], aside[1], high)
+            above = (approach[0], approach[1], high)
+            points = _dedupe_points([start, aside, aside_high, above, approach])
+            if len(points) < 2 or not route_clears_iron(points, seat):
+                continue
+            if any(in_band(point) or not in_left_workspace(point) for point in points):
+                continue
+            key = tuple((round(point[0], 4), round(point[1], 4), round(point[2], 4)) for point in points)
+            if key in seen:
+                continue
+            seen.add(key)
+            routes.append(points)
+    return routes
 
 
 def in_left_workspace(point):
@@ -246,6 +354,25 @@ def rank_bay_pairs(gripper_rows, print_rows, left_tip=None, right_tip=None, limi
             ranked.append((score, gripper, print_head))
     ranked.sort(key=lambda item: item[0], reverse=True)
     return [(gripper, print_head) for _score, gripper, print_head in ranked[:limit]]
+
+
+def rank_extra_seats(rows, occupied_tips, left_tip=None, right_tip=None, limit=8):
+    """Seats clear of the tools already on the rack and of both current tips."""
+    ranked = []
+    for row in rows:
+        tip = row["tip"]
+        if any(dist3(tip, other) < MIN_BAY_SEPARATION_M for other in occupied_tips):
+            continue
+        if left_tip is not None and dist3(tip, left_tip) < 0.05:
+            continue
+        if right_tip is not None and dist3(tip, right_tip) < 0.05:
+            continue
+        separation = min(dist3(tip, other) for other in occupied_tips) if occupied_tips else 0.1
+        strict = float(tip[1]) <= DOCK_Y_MAX
+        score = (1 if strict else 0, min(separation, 0.12), -float(tip[1]))
+        ranked.append((score, row))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [row for _score, row in ranked[:limit]]
 
 
 def sequence_counts(steps, events):

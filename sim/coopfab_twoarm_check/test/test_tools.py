@@ -17,10 +17,13 @@ from coopfab_twoarm_check.tools import (
     execute_swap,
     execute_task,
     format_tool_event,
+    in_left_workspace,
+    iron_clearance_routes,
     object_id,
     rack_geometry,
     rank_bay_pairs,
     rotate_vector,
+    route_clears_iron,
     tool_offset,
     tool_tip,
 )
@@ -43,6 +46,18 @@ class ToolDefinitionTest(unittest.TestCase):
         self.assertIn("not an edit of an upstream link inertial", gripper["note"])
         self.assertEqual(object_id("gripper"), "tool_gripper")
         self.assertEqual(object_id("print_head"), "tool_print_head")
+
+    def test_soldering_iron_is_a_distinct_placeholder(self):
+        iron = TOOLS["soldering_iron"]
+        self.assertEqual(iron["label"], "placeholder")
+        self.assertEqual(tool_offset("soldering_iron"), (0.0, 0.0, 0.020))
+        self.assertNotEqual(iron["tcp_offset_m"], TOOLS["gripper"]["tcp_offset_m"])
+        self.assertNotEqual(iron["tcp_offset_m"], TOOLS["print_head"]["tcp_offset_m"])
+        self.assertNotEqual(iron["box_m"], TOOLS["gripper"]["box_m"])
+        self.assertNotEqual(iron["box_m"], TOOLS["print_head"]["box_m"])
+        self.assertIn("not an edit of an upstream link inertial", iron["note"])
+        self.assertNotIn("mass", iron)
+        self.assertEqual(object_id("soldering_iron"), "tool_soldering_iron")
 
     def test_tip_offset_follows_the_gripper_frame(self):
         origin = (1.0, 2.0, 3.0)
@@ -84,6 +99,27 @@ class ToolDefinitionTest(unittest.TestCase):
         pairs = rank_bay_pairs([gripper], [close, print_head], limit=4)
         self.assertEqual(len(pairs), 1)
         self.assertEqual(pairs[0][1]["tip"], print_head["tip"])
+
+    def test_iron_approach_route_stays_off_the_body(self):
+        # Measured dock from the r1 runs. The straight climb closes on the
+        # iron while the tip is still beside the body.
+        start = (0.138838, -0.408037, 0.197538)
+        approach = (0.124267, -0.370539, 0.313311)
+        seat = (0.124285, -0.370585, 0.2736)
+        self.assertFalse(route_clears_iron([start, approach], seat))
+        routes = iron_clearance_routes(start, approach, seat)
+        self.assertGreaterEqual(len(routes), 1)
+        for route in routes:
+            self.assertTrue(route_clears_iron(route, seat), route)
+            self.assertAlmostEqual(route[0][0], start[0], places=6)
+            self.assertAlmostEqual(route[0][1], start[1], places=6)
+            self.assertAlmostEqual(route[0][2], start[2], places=6)
+            self.assertAlmostEqual(route[-1][0], approach[0], places=6)
+            self.assertAlmostEqual(route[-1][1], approach[1], places=6)
+            self.assertAlmostEqual(route[-1][2], approach[2], places=6)
+            self.assertTrue(all(in_left_workspace(point) and not in_band(point) for point in route))
+        self.assertEqual(TOOLS["gripper"]["box_m"], (0.012, 0.016, 0.012))
+        self.assertEqual(TOOLS["soldering_iron"]["box_m"], (0.006, 0.006, 0.022))
 
 
 class ToolChangerTest(unittest.TestCase):
