@@ -7,14 +7,22 @@ generation is rejected and does not change the current owner. A
 mid-print dropout does not mark the station complete.
 """
 
+import math
+
 from coopfab_twoarm_check.fleet_budget import (
     AA2_FAIL_S,
     BRINGUP_READY_S,
     HEARTBEAT_DETECT_S,
     HEARTBEAT_LOSS_S,
 )
+from coopfab_twoarm_check.fleet_geom import _segment_distance, chassis_center, reachable
 from coopfab_twoarm_check.floor_geom import localization_ok
 from coopfab_twoarm_check.floor_ready import missing_nav_readiness, nav_readiness_error
+
+# Radius already used to close lanes around a stopped chassis. Bypass
+# lanes are inside this radius too. A hold with no mutex is still occupied
+# when the chassis center is inside it.
+OBSTACLE_LANE_M = 0.35
 
 RMF_PROCESSES = (
     "rmf_traffic_schedule",
@@ -145,6 +153,74 @@ def reassignment_received(phase, station_id, reassigned_ids, response_kind):
     if station_id in reassigned_ids and phase in ("navigating", "act_print", "act_print_seq"):
         return True
     return False
+
+
+def obstacle_closure(layout, pose, radius=OBSTACLE_LANE_M):
+    """Lanes and waypoints a stopped chassis occupies.
+
+    Both directions of a lane are included, and so are bypass lanes.
+    A holding point inside the radius is occupied even though it has no mutex.
+    """
+    if pose is None:
+        return {"lanes": [], "waypoints": [], "lane_names": []}
+    if len(pose) >= 3:
+        point = chassis_center(pose)
+    else:
+        point = (float(pose[0]), float(pose[1]))
+    lanes = []
+    names = []
+    seen = set()
+    for lane in layout["lanes"]:
+        begin = layout["waypoints"][lane["begin"]]
+        end = layout["waypoints"][lane["end"]]
+        dist = _segment_distance(point[0], point[1], begin["x"], begin["y"], end["x"], end["y"])
+        if dist >= float(radius):
+            continue
+        lanes.append(int(lane["index"]))
+        pair = tuple(sorted((lane["begin_name"], lane["end_name"])))
+        if pair not in seen:
+            seen.add(pair)
+            names.append(f"{pair[0]}-{pair[1]}")
+    waypoints = []
+    for waypoint in layout["waypoints"]:
+        dist = math.hypot(waypoint["x"] - point[0], waypoint["y"] - point[1])
+        if dist < float(radius):
+            waypoints.append(waypoint["name"])
+    return {"lanes": lanes, "waypoints": waypoints, "lane_names": names}
+
+
+def retreat_for_block(layout, station, closure):
+    """Keep the station retreat when that hold is free and still reachable.
+
+    An occupied hold is replaced by the nearest free holding point the
+    closed lanes still leave reachable from the station.
+    """
+    closed = closure.get("lanes") or []
+    blocked = set(closure.get("waypoints") or [])
+    current = station["retreat"]
+    reached = reachable(layout, station["waypoint"], closed)
+    if current not in blocked and current in reached:
+        return current
+    origin = None
+    candidates = []
+    for waypoint in layout["waypoints"]:
+        if waypoint["name"] == station["waypoint"]:
+            origin = waypoint
+        if not waypoint.get("holding"):
+            continue
+        if waypoint["name"] in blocked or waypoint["name"] not in reached:
+            continue
+        candidates.append(waypoint)
+    if not candidates or origin is None:
+        return current
+
+    def _key(waypoint):
+        return (
+            math.hypot(waypoint["x"] - origin["x"], waypoint["y"] - origin["y"]),
+            waypoint["name"],
+        )
+
+    return min(candidates, key=_key)["name"]
 
 
 def task_ids_to_cancel(pending, current_ids, mode):

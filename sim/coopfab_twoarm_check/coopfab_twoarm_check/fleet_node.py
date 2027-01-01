@@ -88,8 +88,10 @@ from coopfab_twoarm_check.fleet_logic import (
     missing_fleet_readiness,
     navigation_failure_counts,
     dropout_task_ids,
+    obstacle_closure,
     print_job_settled,
     reassignment_received,
+    retreat_for_block,
     task_ids_to_cancel,
     printing_motion_decision,
 )
@@ -869,11 +871,22 @@ class FleetCoordinator(Node):
         )
         self._set_commission(slot, False)
         self._cancel_motion(slot, "dropout")
+        closure = {"lanes": [], "waypoints": [], "lane_names": []}
+        if slot.gz is not None:
+            closure = obstacle_closure(self._layout, slot.gz)
         if self._mode == "ab":
             # Cancel the underway task before lanes close. A lane closure
             # replans whatever task is still active and takes the mutex again.
+            self._ab["closure"] = closure
+            self._ab["blocked_waypoints"] = list(closure["waypoints"])
+            self._ab["blocked_lane_names"] = list(closure["lane_names"])
+            self._ab["retreats"] = {}
+            self._ab["retreat_rewritten"] = False
+            if slot.gz is not None:
+                self._ab["pose"] = [float(slot.gz[0]), float(slot.gz[1]), float(slot.gz[2])]
             self._cancel_dropped_tasks(slot)
-        self._close_obstacle_lanes(slot)
+            self._cancel_blocked_retreats(slot, closure)
+        self._close_obstacle_lanes(slot, closure)
         if self._mode == "aa":
             self._aa["blocked_robot"] = slot.name
             self._aa["detected_t"] = now
@@ -900,24 +913,28 @@ class FleetCoordinator(Node):
         )
         return True
 
-    def _close_obstacle_lanes(self, slot):
-        if slot.gz is None or self._fleet_handle is None:
+    def _close_obstacle_lanes(self, slot, closure):
+        if self._fleet_handle is None:
             return
         indices = []
-        point = chassis_center(slot.gz[:3])
-        for lane in self._layout["lanes"]:
-            if lane["bypass"] or lane["index"] in self._closed_lanes:
+        for index in closure.get("lanes") or []:
+            index = int(index)
+            if index in self._closed_lanes or index in indices:
                 continue
-            begin = self._layout["waypoints"][lane["begin"]]
-            end = self._layout["waypoints"][lane["end"]]
-            dist = _segment_distance(point[0], point[1], begin["x"], begin["y"], end["x"], end["y"])
-            if dist < 0.35:
-                indices.append(int(lane["index"]))
+            indices.append(index)
         if not indices:
             return
         self._fleet_handle.close_lanes(indices)
         self._closed_lanes.extend(indices)
-        self._evidence.append({"kind": "close_lanes", "robot": slot.name, "lanes": indices, "reason": "stopped_robot"})
+        self._evidence.append(
+            {
+                "kind": "close_lanes",
+                "robot": slot.name,
+                "lanes": indices,
+                "waypoints": list(closure.get("waypoints") or []),
+                "reason": "stopped_robot",
+            }
+        )
 
     def _begin_reassign(self, slot, now):
         survivor = self._other(slot).name
@@ -937,6 +954,18 @@ class FleetCoordinator(Node):
         api = "reassign_dispatched_tasks"
         if cancelled and active:
             api = "cancel_task_request+cancel_task+dispatch_task_request"
+        closure = self._ab.get("closure") or {"lanes": [], "waypoints": []}
+        blocked = set(closure.get("waypoints") or [])
+        targets = []
+        if active:
+            targets.append(active)
+        for sid, station in self._ledger.stations.items():
+            if sid in targets or station["status"] in ("completed", "printing"):
+                continue
+            layout_station = self._stations.get(sid)
+            if layout_station is None or layout_station["retreat"] not in blocked:
+                continue
+            targets.append(sid)
         if self._fleet_handle is not None:
             try:
                 self._fleet_handle.reassign_dispatched_tasks()
@@ -946,12 +975,20 @@ class FleetCoordinator(Node):
             {"robot": slot.name, "t": now, "owned": owned, "api": api, "cancelled": cancelled}
         )
         # The underway station does not move with reassign. One replacement.
-        # Queued stations are left for reassign_dispatched_tasks.
-        for sid in ([active] if active else []):
+        # A queued station whose retreat hold is occupied is replaced too, so
+        # the survivor is not sent to that hold. Other queued stations stay
+        # with reassign_dispatched_tasks.
+        retreats = {}
+        for sid in targets:
             station = self._stations[sid]
-            request_id = self._send_api(dispatch_station(station, FLEET_NAME), station=sid, kind="reassign")
+            chosen = retreat_for_block(self._layout, station, closure)
+            body = station if chosen == station["retreat"] else dict(station, retreat=chosen)
+            if chosen != station["retreat"]:
+                self._ab["retreat_rewritten"] = True
+            retreats[sid] = chosen
+            request_id = self._send_api(dispatch_station(body, FLEET_NAME), station=sid, kind="reassign")
             old = self._ledger.stations[sid]
-            if cancelled:
+            if cancelled and sid == active:
                 old["task_id"] = cancelled[0]
             old_generation = old["generation"]
             old_task = old["task_id"]
@@ -959,8 +996,10 @@ class FleetCoordinator(Node):
             self._publish(
                 "AB reassigned "
                 f"station={sid} old_owner={slot.name} old_generation={old_generation} "
-                f"new_owner={survivor} old_task={old_task or '-'} new_task={request_id} api={api}"
+                f"new_owner={survivor} old_task={old_task or '-'} new_task={request_id} "
+                f"retreat={chosen} api={api}"
             )
+        self._ab["retreats"] = retreats
         self._ab["detected_t"] = now
         self._ab["robot"] = slot.name
         self._ab["survivor"] = survivor
@@ -979,6 +1018,30 @@ class FleetCoordinator(Node):
             self._cancel_rmf(slot, task_id)
         self._ab["cancelled_ids"] = ids
         self.get_logger().info(f"AB cancel tasks {ids}")
+
+    def _cancel_blocked_retreats(self, slot, closure):
+        """Cancel queued tasks whose retreat hold is the stopped chassis.
+
+        The underway task is already cancelled. A queued compose task still
+        names that hold, and reassign would hand the survivor the same goal.
+        """
+        blocked = set(closure.get("waypoints") or [])
+        if not blocked:
+            return
+        cancelled = list(self._ab.get("cancelled_ids") or [])
+        for sid, station in self._ledger.stations.items():
+            if station["status"] in ("completed", "printing"):
+                continue
+            layout_station = self._stations.get(sid)
+            if layout_station is None or layout_station["retreat"] not in blocked:
+                continue
+            task_id = str(station.get("task_id") or "")
+            if not task_id or task_id in cancelled:
+                continue
+            owner = self._slots.get(station.get("owner")) or slot
+            self._cancel_rmf(owner, task_id)
+            cancelled.append(task_id)
+        self._ab["cancelled_ids"] = cancelled
 
     def _cancel_rmf(self, slot, task_id):
         if not task_id:
@@ -1051,6 +1114,26 @@ class FleetCoordinator(Node):
                         slot.pending_action = (payload, execution)
 
     def _begin_nav(self, slot, payload, execution):
+        blocked = set((self._ab.get("closure") or {}).get("waypoints") or [])
+        waypoint = self._wp.get(payload["name"])
+        if (
+            self._mode == "ab"
+            and payload["name"] in blocked
+            and waypoint is not None
+            and waypoint.get("holding")
+        ):
+            # An older compose task can still name the occupied hold. Do not
+            # hand that goal to Nav2. Finishing the phase lets the task end
+            # from the robot's real pose.
+            self.get_logger().info(f"{slot.name} skip blocked hold {payload['name']}")
+            self._evidence.append(
+                {"kind": "skip_blocked_hold", "robot": slot.name, "waypoint": payload["name"]}
+            )
+            slot.execution = execution
+            slot.nav_name = payload["name"]
+            slot.phase = "idle"
+            self._finish_execution(slot)
+            return
         slot.execution = execution
         slot.nav_name = payload["name"]
         slot.nav_check = self._check
@@ -1773,10 +1856,39 @@ class FleetCoordinator(Node):
             self._release_fleet_tasks()
             return
 
+    def _announce_retreat_block(self):
+        """Say when a base is sitting on an unfinished station's retreat hold.
+
+        The Gazebo fault waits for this line, so the dropped pose is that
+        hold and not whichever point the next leg happened to start from.
+        """
+        if self._ab.get("retreat_announced") or self._ab.get("detected_t"):
+            return
+        for slot in self._slots.values():
+            if len(slot.completed_ids) < 1 or slot.gz is None:
+                continue
+            closure = obstacle_closure(self._layout, slot.gz)
+            blocked = set(closure["waypoints"])
+            hits = []
+            for sid, station in self._stations.items():
+                if sid not in self._ledger.stations:
+                    continue
+                if self._ledger.stations[sid]["status"] == "completed":
+                    continue
+                if station["retreat"] in blocked:
+                    hits.append(sid)
+            if not hits:
+                continue
+            held = next(name for name in closure["waypoints"] if name in {self._stations[sid]["retreat"] for sid in hits})
+            self._ab["retreat_announced"] = True
+            self._publish(f"AB on_retreat robot={slot.name} waypoint={held} stations={','.join(hits)}")
+            return
+
     def _tick_ab(self, now):
         if self._ab_step == "bag":
             self._tick_print("AB", now)
             return
+        self._announce_retreat_block()
         if self._ab.get("detected_t") and not self._ab.get("received_t"):
             survivor = self._slots.get(self._ab.get("survivor"))
             phase = None
@@ -2288,15 +2400,6 @@ def _task_id(payload):
 def _lerp_time(start, end):
     peak = max(abs(float(start[index]) - float(end[index])) for index in range(5))
     return max(0.8, peak / 0.5)
-
-
-def _segment_distance(x, y, x0, y0, x1, y1):
-    dx, dy = x1 - x0, y1 - y0
-    length_sq = dx * dx + dy * dy
-    if length_sq < 1e-12:
-        return math.hypot(x - x0, y - y0)
-    fraction = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / length_sq))
-    return math.hypot(x - (x0 + fraction * dx), y - (y0 + fraction * dy))
 
 
 def _write_json(path, document):

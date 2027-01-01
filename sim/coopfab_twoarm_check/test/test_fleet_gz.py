@@ -3,9 +3,9 @@
 
 Z dispatches four station tasks through Open-RMF. AA drives an opposing
 pair through the shared corridor, then a blocked corridor that must be
-refused. AB drops one base after it has finished a station and is on
-the way to another. The test injects the faults. It does not assign
-stations.
+refused. AB drops one base after it has finished a station and is
+sitting on an unfinished station's retreat hold. The test injects the
+faults. It does not assign stations.
 """
 
 import json
@@ -215,7 +215,7 @@ class TestFleetChecks(unittest.TestCase):
             if self._done("AB"):
                 return True
             for line in self._status:
-                if line.startswith("AB navigating") and dropped["robot"] is None:
+                if line.startswith("AB on_retreat") and dropped["robot"] is None:
                     fields = _fields(line)
                     dropped["robot"] = fields.get("robot")
                     message = String()
@@ -243,7 +243,7 @@ class TestFleetChecks(unittest.TestCase):
             return False
 
         self._spin_until(_ab, CHECK_TIMEOUT_S, "check AB did not finish")
-        self.assertIsNotNone(dropped["robot"], "AB never announced navigation")
+        self.assertIsNotNone(dropped["robot"], "AB never occupied a retreat hold")
         self.assertTrue(stale["sent"], "AB reassignment was not announced")
         self._assert_ab(self._load("AB"))
 
@@ -345,6 +345,14 @@ class TestFleetChecks(unittest.TestCase):
         self.assertTrue(any(event["kind"] == "reassigned" for event in report["ledger_events"]))
         reprinted = [station for station in report["stations"] if station.get("reassignments", 0) > 1]
         self.assertEqual(reprinted, [])
+        self.assertTrue(dropout.get("blocked_waypoints"), dropout)
+        self.assertTrue(dropout.get("retreat_rewritten"), dropout)
+        blocked = set(dropout["blocked_waypoints"])
+        for sid, chosen in (dropout.get("retreats") or {}).items():
+            self.assertNotIn(chosen, blocked, sid)
+        bypass = set(self.layout["bypass_lane_indices"])
+        self.assertTrue(bypass.intersection(report["closed_lanes"]), report["closed_lanes"])
+        self.assertEqual(report["fallback_stops"], 0)
         print(
             "AB metrics "
             f"robot={dropout.get('robot')} delay_s={dropout.get('delay_s')} "

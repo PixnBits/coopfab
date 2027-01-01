@@ -56,9 +56,11 @@ from coopfab_twoarm_check.fleet_logic import (
     navigation_failure_counts,
     nav_result_policy,
     dropout_task_ids,
+    obstacle_closure,
     print_job_settled,
     printing_motion_decision,
     reassignment_received,
+    retreat_for_block,
     task_ids_to_cancel,
     send_nav_if_ready,
 )
@@ -365,6 +367,45 @@ class TestFleetFaults(unittest.TestCase):
         self.assertFalse(reassignment_received("idle", "b0", {"b0"}, None))
         self.assertTrue(reassignment_received("navigating", "b0", {"b0"}, None))
         self.assertTrue(reassignment_received(None, None, (), "reassign"))
+
+    def test_retreat_hold_is_blocked_when_the_dropped_base_sits_on_it(self):
+        layout = build_fleet_layout()
+        by_name = {item["name"]: item for item in layout["waypoints"]}
+        by_id = {item["id"]: item for item in layout["stations"]}
+        # Worst case: the chassis is on a1's retreat hold. The direct lane,
+        # the corridor entry, and the bypass into that hold all overlap.
+        pose = (by_name["a_east"]["x"], by_name["a_east"]["y"], 0.0)
+        closure = obstacle_closure(layout, pose)
+        self.assertIn("a_east", closure["waypoints"])
+        self.assertIn("a1-a_east", closure["lane_names"])
+        self.assertIn("a_east-by_east", closure["lane_names"])
+        self.assertIn("a_east-corr_east", closure["lane_names"])
+        chosen = retreat_for_block(layout, by_id["a1"], closure)
+        self.assertNotEqual(chosen, "a_east")
+        self.assertNotIn(chosen, closure["waypoints"])
+        self.assertIn(chosen, reachable(layout, "a1", closure["lanes"]))
+        self.assertNotIn("a_east", reachable(layout, "a1", closure["lanes"]))
+        # The same hold is b1's retreat. It moves as well.
+        self.assertNotEqual(retreat_for_block(layout, by_id["b1"], closure), "a_east")
+        # A stop on the other path does not take a1's retreat away.
+        other = (by_name["b_west"]["x"], by_name["b_west"]["y"], 0.0)
+        other_closure = obstacle_closure(layout, other)
+        self.assertIn("b_west", other_closure["waypoints"])
+        self.assertNotIn("a_east", other_closure["waypoints"])
+        self.assertEqual(retreat_for_block(layout, by_id["a1"], other_closure), "a_east")
+        # Mid-lane on a1–a_east closes that lane and leaves the hold reachable
+        # by the bypass. The retreat name stays a_east.
+        midpoint = (
+            (by_name["a1"]["x"] + by_name["a_east"]["x"]) / 2.0,
+            by_name["a1"]["y"],
+            0.0,
+        )
+        mid = obstacle_closure(layout, midpoint)
+        self.assertIn("a1-a_east", mid["lane_names"])
+        self.assertNotIn("a_east", mid["waypoints"])
+        self.assertNotIn("a_east-by_east", mid["lane_names"])
+        self.assertEqual(retreat_for_block(layout, by_id["a1"], mid), "a_east")
+        self.assertIn("a_east", reachable(layout, "a1", mid["lanes"]))
 
     def test_mid_print_dropout_is_not_complete(self):
         result = mid_print_dropout("printing")
