@@ -114,7 +114,7 @@ def _mapped_lib(maps_text, needle):
 
 def require_patched_rmw(role):
     """The process named by role has the patched rmw library mapped."""
-    if role not in ("mock", "gz"):
+    if role not in ("mock", "gz", "fleet"):
         raise ValueError(role)
     found = []
     for entry in os.listdir("/proc"):
@@ -134,6 +134,14 @@ def require_patched_rmw(role):
             continue
         if role == "gz" and "gz_ros2_control" not in maps_text:
             continue
+        # Both fleet bases load gz_ros2_control inside one gz sim process.
+        # A separate controller_manager process, if one exists, must carry
+        # the same marker. The loop raises when a mapped library lacks it.
+        if role == "fleet":
+            in_gz = "gz_ros2_control" in maps_text
+            in_cm = b"controller_manager" in command
+            if not in_gz and not in_cm:
+                continue
         path = _mapped_lib(maps_text, RMW_LIB)
         if not path:
             continue

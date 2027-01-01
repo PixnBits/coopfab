@@ -224,6 +224,142 @@ test "$(dpkg-query -W -f '${Version}' ros-jazzy-diff-drive-controller)" = "4.43.
 rm -rf /var/lib/apt/lists/*
 EOF
 
+# Phase 6 slice 2: pinned Open-RMF runtime from the same 2026-11-16
+# snapshot. This layer is after the slice-1 Nav2 layer. It does not
+# install rmf-dev, the rmf_demos family, traffic-editor, or visualization
+# packages. The issue #4 shared library must be unchanged.
+RUN <<'EOF'
+set -eux
+if grep -R -n 'packages.ros.org' /etc/apt/sources.list /etc/apt/sources.list.d; then
+  echo "live ROS repo is still configured" >&2
+  exit 1
+fi
+apt-get update
+found=0
+for rel in /var/lib/apt/lists/*snapshots.ros.org*Release; do
+  if [ ! -f "$rel" ]; then
+    continue
+  fi
+  found=1
+  if grep -q '^Valid-Until:' "$rel"; then
+    until=$(grep '^Valid-Until:' "$rel" | head -1 | sed 's/^Valid-Until: *//')
+    until_epoch=$(date -u -d "$until" +%s)
+    now=$(date -u +%s)
+    if [ "$until_epoch" -lt "$now" ]; then
+      echo "snapshot Valid-Until expired: $until" >&2
+      exit 1
+    fi
+  fi
+done
+test "$found" -eq 1
+if find /var/lib/apt/lists -name '*packages.ros.org*' | grep -q .; then
+  echo "live ROS package lists were fetched" >&2
+  exit 1
+fi
+rmw_lib=/opt/ros/jazzy/lib/librmw_fastrtps_shared_cpp.so
+marker='COOPFAB_RMW_ISSUE4_PATCH rmw_fastrtps 8.4.5 6bba0a746ba362ead10585bf4f4bbc49d62e0955'
+grep -a -F -q "$marker" "$rmw_lib"
+sha_before=$(sha256sum "$rmw_lib" | awk '{print $1}')
+dpkg-query -W -f '${Package} ${Version}\n' | sort > /tmp/dpkg-before.txt
+sim=$(apt-get install -s --no-install-recommends --no-upgrade \
+  python3-pyrsistent=0.20.0-1build2 \
+  python3-jsonschema=4.10.3-2ubuntu1 \
+  ros-jazzy-nlohmann-json-schema-validator-vendor=0.4.1-1noble.20260225.235755 \
+  ros-jazzy-pybind11-json-vendor=0.4.2-1noble.20260226.002736 \
+  ros-jazzy-rmf-api-msgs=0.3.1-1noble.20260225.225114 \
+  ros-jazzy-rmf-utils=1.6.2-1noble.20260225.141159 \
+  ros-jazzy-rmf-traffic=3.3.3-1noble.20260603.151845 \
+  ros-jazzy-rmf-battery=0.3.1-1noble.20260604.024943 \
+  ros-jazzy-rmf-building-map-msgs=1.4.1-1noble.20261105.060657 \
+  ros-jazzy-rmf-dispenser-msgs=3.3.1-1noble.20261105.060700 \
+  ros-jazzy-rmf-door-msgs=3.3.1-1noble.20261105.053501 \
+  ros-jazzy-rmf-fleet-msgs=3.3.1-1noble.20261105.053508 \
+  ros-jazzy-rmf-ingestor-msgs=3.3.1-1noble.20261105.060902 \
+  ros-jazzy-rmf-lift-msgs=3.3.1-1noble.20261105.053520 \
+  ros-jazzy-rmf-task=2.5.1-1noble.20260604.104302 \
+  ros-jazzy-rmf-task-msgs=3.3.1-1noble.20261105.060907 \
+  ros-jazzy-rmf-site-map-msgs=3.3.1-1noble.20261105.053526 \
+  ros-jazzy-rmf-traffic-msgs=3.3.1-1noble.20261105.060722 \
+  ros-jazzy-rmf-traffic-ros2=2.7.2-1noble.20261105.090209 \
+  libwebsocketpp-dev=0.8.2-4 \
+  ros-jazzy-rmf-websocket=2.7.2-1noble.20261105.102820 \
+  ros-jazzy-rmf-task-ros2=2.7.2-1noble.20261105.103413 \
+  ros-jazzy-rmf-task-sequence=2.5.1-1noble.20260604.105336 \
+  ros-jazzy-rmf-fleet-adapter=2.7.2-1noble.20261105.104417 \
+  ros-jazzy-rmf-fleet-adapter-python=2.7.2-1noble.20261105.113456)
+printf '%s\n' "$sim"
+printf '%s\n' "$sim" | grep -q '^0 upgraded, 25 newly installed, 0 to remove'
+apt-get install -y --no-install-recommends --no-upgrade \
+  python3-pyrsistent=0.20.0-1build2 \
+  python3-jsonschema=4.10.3-2ubuntu1 \
+  ros-jazzy-nlohmann-json-schema-validator-vendor=0.4.1-1noble.20260225.235755 \
+  ros-jazzy-pybind11-json-vendor=0.4.2-1noble.20260226.002736 \
+  ros-jazzy-rmf-api-msgs=0.3.1-1noble.20260225.225114 \
+  ros-jazzy-rmf-utils=1.6.2-1noble.20260225.141159 \
+  ros-jazzy-rmf-traffic=3.3.3-1noble.20260603.151845 \
+  ros-jazzy-rmf-battery=0.3.1-1noble.20260604.024943 \
+  ros-jazzy-rmf-building-map-msgs=1.4.1-1noble.20261105.060657 \
+  ros-jazzy-rmf-dispenser-msgs=3.3.1-1noble.20261105.060700 \
+  ros-jazzy-rmf-door-msgs=3.3.1-1noble.20261105.053501 \
+  ros-jazzy-rmf-fleet-msgs=3.3.1-1noble.20261105.053508 \
+  ros-jazzy-rmf-ingestor-msgs=3.3.1-1noble.20261105.060902 \
+  ros-jazzy-rmf-lift-msgs=3.3.1-1noble.20261105.053520 \
+  ros-jazzy-rmf-task=2.5.1-1noble.20260604.104302 \
+  ros-jazzy-rmf-task-msgs=3.3.1-1noble.20261105.060907 \
+  ros-jazzy-rmf-site-map-msgs=3.3.1-1noble.20261105.053526 \
+  ros-jazzy-rmf-traffic-msgs=3.3.1-1noble.20261105.060722 \
+  ros-jazzy-rmf-traffic-ros2=2.7.2-1noble.20261105.090209 \
+  libwebsocketpp-dev=0.8.2-4 \
+  ros-jazzy-rmf-websocket=2.7.2-1noble.20261105.102820 \
+  ros-jazzy-rmf-task-ros2=2.7.2-1noble.20261105.103413 \
+  ros-jazzy-rmf-task-sequence=2.5.1-1noble.20260604.105336 \
+  ros-jazzy-rmf-fleet-adapter=2.7.2-1noble.20261105.104417 \
+  ros-jazzy-rmf-fleet-adapter-python=2.7.2-1noble.20261105.113456
+for spec in \
+  python3-pyrsistent=0.20.0-1build2 \
+  python3-jsonschema=4.10.3-2ubuntu1 \
+  ros-jazzy-nlohmann-json-schema-validator-vendor=0.4.1-1noble.20260225.235755 \
+  ros-jazzy-pybind11-json-vendor=0.4.2-1noble.20260226.002736 \
+  ros-jazzy-rmf-api-msgs=0.3.1-1noble.20260225.225114 \
+  ros-jazzy-rmf-utils=1.6.2-1noble.20260225.141159 \
+  ros-jazzy-rmf-traffic=3.3.3-1noble.20260603.151845 \
+  ros-jazzy-rmf-battery=0.3.1-1noble.20260604.024943 \
+  ros-jazzy-rmf-building-map-msgs=1.4.1-1noble.20261105.060657 \
+  ros-jazzy-rmf-dispenser-msgs=3.3.1-1noble.20261105.060700 \
+  ros-jazzy-rmf-door-msgs=3.3.1-1noble.20261105.053501 \
+  ros-jazzy-rmf-fleet-msgs=3.3.1-1noble.20261105.053508 \
+  ros-jazzy-rmf-ingestor-msgs=3.3.1-1noble.20261105.060902 \
+  ros-jazzy-rmf-lift-msgs=3.3.1-1noble.20261105.053520 \
+  ros-jazzy-rmf-task=2.5.1-1noble.20260604.104302 \
+  ros-jazzy-rmf-task-msgs=3.3.1-1noble.20261105.060907 \
+  ros-jazzy-rmf-site-map-msgs=3.3.1-1noble.20261105.053526 \
+  ros-jazzy-rmf-traffic-msgs=3.3.1-1noble.20261105.060722 \
+  ros-jazzy-rmf-traffic-ros2=2.7.2-1noble.20261105.090209 \
+  libwebsocketpp-dev=0.8.2-4 \
+  ros-jazzy-rmf-websocket=2.7.2-1noble.20261105.102820 \
+  ros-jazzy-rmf-task-ros2=2.7.2-1noble.20261105.103413 \
+  ros-jazzy-rmf-task-sequence=2.5.1-1noble.20260604.105336 \
+  ros-jazzy-rmf-fleet-adapter=2.7.2-1noble.20261105.104417 \
+  ros-jazzy-rmf-fleet-adapter-python=2.7.2-1noble.20261105.113456
+do
+  pkg=${spec%%=*}
+  ver=${spec#*=}
+  got=$(dpkg-query -W -f '${Version}' "$pkg")
+  test "$got" = "$ver"
+done
+sha_after=$(sha256sum "$rmw_lib" | awk '{print $1}')
+test "$sha_before" = "$sha_after"
+grep -a -F -q "$marker" "$rmw_lib"
+dpkg-query -W -f '${Package} ${Version}\n' | sort > /tmp/dpkg-after.txt
+if comm -23 /tmp/dpkg-before.txt /tmp/dpkg-after.txt | grep -q .; then
+  echo "previously installed package changed or was removed" >&2
+  comm -23 /tmp/dpkg-before.txt /tmp/dpkg-after.txt >&2
+  exit 1
+fi
+rm -f /tmp/dpkg-before.txt /tmp/dpkg-after.txt
+rm -rf /var/lib/apt/lists/*
+EOF
+
 RUN mkdir -m 777 /ws
 
 WORKDIR /ws
