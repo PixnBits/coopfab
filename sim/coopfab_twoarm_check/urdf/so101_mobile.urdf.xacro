@@ -25,6 +25,15 @@
   <xacro:arg
     name="simulation_controllers"
     default="$(find coopfab_twoarm_check)/config/mobile_controllers.yaml"/>
+  <!-- Defaults keep the single-base URDF. The fleet launch sets these. -->
+  <xacro:arg name="arm_prefix" default="left_"/>
+  <xacro:arg name="wheel_prefix" default=""/>
+  <xacro:arg name="hardware_name" default="left_SO_ARM101"/>
+  <xacro:arg name="robot_namespace" default=""/>
+  <xacro:arg name="robot_description_topic" default="/robot_description"/>
+  <xacro:arg name="gz_plugin_name" default="gz_ros2_control::GazeboSimROS2ControlPlugin"/>
+  <!-- Args are not ${} names. Copy once so the plugin block can test it. -->
+  <xacro:property name="robot_ns" value="$(arg robot_namespace)"/>
 
   <link name="base_link">
     <inertial>
@@ -87,8 +96,8 @@
     </joint>
   </xacro:macro>
   <!-- drive_* so the spawn collision strip (left_* arm links) keeps both wheels. -->
-  <xacro:mobile_wheel prefix="drive_left" y="0.12"/>
-  <xacro:mobile_wheel prefix="drive_right" y="-0.12"/>
+  <xacro:mobile_wheel prefix="$(arg wheel_prefix)drive_left" y="0.12"/>
+  <xacro:mobile_wheel prefix="$(arg wheel_prefix)drive_right" y="-0.12"/>
 
   <link name="caster_link">
     <inertial>
@@ -119,7 +128,7 @@
   <xacro:include filename="$(find so_arm101_description)/urdf/so_arm101_macro.xacro"/>
   <xacro:include filename="$(find coopfab_twoarm_check)/urdf/so101.ros2_control.xacro"/>
   <xacro:so_arm101
-    prefix="left_"
+    prefix="$(arg arm_prefix)"
     color="0.2 0.7 0.85 1.0"
     parent="arm_mount"
     x="0"
@@ -129,22 +138,22 @@
     pitch="0"
     yaw="0"/>
 
-  <link name="left_nozzle_tcp">
+  <link name="$(arg arm_prefix)nozzle_tcp">
     <inertial>
       <origin xyz="0 0 0" rpy="0 0 0"/>
       <mass value="1e-9"/>
       <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0"/>
     </inertial>
   </link>
-  <joint name="left_nozzle_tcp_joint" type="fixed">
+  <joint name="$(arg arm_prefix)nozzle_tcp_joint" type="fixed">
     <origin xyz="0 0 0.01" rpy="0 0 0"/>
-    <parent link="left_gripper_frame_link"/>
-    <child link="left_nozzle_tcp"/>
+    <parent link="$(arg arm_prefix)gripper_frame_link"/>
+    <child link="$(arg arm_prefix)nozzle_tcp"/>
   </joint>
 
   <xacro:so101_ros2_control
-    prefix="left_"
-    hardware_name="left_SO_ARM101"
+    prefix="$(arg arm_prefix)"
+    hardware_name="$(arg hardware_name)"
     ros2_control_hardware_type="$(arg ros2_control_hardware_type)"
     usb_port="$(arg left_usb_port)"/>
 
@@ -152,12 +161,12 @@
     <hardware>
       <plugin>gz_ros2_control/GazeboSimSystem</plugin>
     </hardware>
-    <joint name="drive_left_wheel_joint">
+    <joint name="$(arg wheel_prefix)drive_left_wheel_joint">
       <command_interface name="velocity"/>
       <state_interface name="position"/>
       <state_interface name="velocity"/>
     </joint>
-    <joint name="drive_right_wheel_joint">
+    <joint name="$(arg wheel_prefix)drive_right_wheel_joint">
       <command_interface name="velocity"/>
       <state_interface name="position"/>
       <state_interface name="velocity"/>
@@ -166,13 +175,18 @@
 
   <gazebo>
     <self_collide>false</self_collide>
-    <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+    <plugin filename="gz_ros2_control-system" name="$(arg gz_plugin_name)">
       <parameters>$(arg simulation_controllers)</parameters>
       <!-- Position joints only. 0.8 is a sim tune for this heavier base.
            The dual-arm launch keeps 0.5. -->
       <position_proportional_gain>0.8</position_proportional_gain>
       <ros>
-        <remapping>/controller_manager/robot_description:=/robot_description</remapping>
+        <xacro:unless value="${robot_ns == ''}">
+          <namespace>$(arg robot_namespace)</namespace>
+          <remapping>/tf:=/tf</remapping>
+          <remapping>/tf_static:=/tf_static</remapping>
+        </xacro:unless>
+        <remapping>/controller_manager/robot_description:=$(arg robot_description_topic)</remapping>
       </ros>
     </plugin>
   </gazebo>

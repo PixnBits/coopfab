@@ -163,6 +163,14 @@ from coopfab_twoarm_check.tools import (
     tool_tip,
     touch_links,
 )
+from coopfab_twoarm_check.r_diag import (
+    empty_r_diag,
+    format_r_diag_summary,
+    format_r_sample_line,
+    note_r_sample,
+    public_r_diag,
+    read_host_snapshot,
+)
 from coopfab_twoarm_check.toolpath import (
     ARM_JOINT_SUFFIXES,
     ARRIVE_JOINT_TOL_RAD,
@@ -959,6 +967,8 @@ class FakePrintHead(Node):
         fault_prefix="H",
         support_hold=None,
         measure=None,
+        *,
+        sample_clock=None,
     ):
         # loss_here is local so a later park plan, which does not pass
         # support_hold, does not reuse a support-loss from this send.
@@ -1016,7 +1026,16 @@ class FakePrintHead(Node):
                         actual = measure(side)
                     if actual is not None:
                         self._append_deposit(actual, side=side)
-                        errors.append(_dist(actual, desired))
+                        error = _dist(actual, desired)
+                        errors.append(error)
+                        # Check R passes sample_clock. One clock read per
+                        # sample, after the error is stored. The 0.001 s
+                        # yield above is unchanged, and this adds no sleep.
+                        if sample_clock is not None:
+                            try:
+                                sample_clock(len(errors) - 1, error, elapsed, total)
+                            except Exception:
+                                pass
             if fault_watch is not None and not announced and elapsed >= 0.0:
                 start, end = segment
                 self._publish(
@@ -3844,8 +3863,11 @@ class FakePrintHead(Node):
             self._count_loop_goals = False
             self._stop_loop_bag()
 
-    def _finish_tool_segment(self):
-        """Short in-band line on the mounted print_head TCP."""
+    def _finish_tool_segment(self, diagnose=False):
+        """Short in-band line on the mounted print_head TCP.
+
+        diagnose is check R only. Other callers keep the original sample loop.
+        """
         offset = tool_offset("print_head")
         found = None
         for values in sample_joint_values("left"):
@@ -3915,6 +3937,24 @@ class FakePrintHead(Node):
             f"x0={start[0]:.4f} y0={start[1]:.4f} z0={start[2]:.4f} "
             f"x1={achieved[0]:.4f} y1={achieved[1]:.4f} z1={achieved[2]:.4f}"
         )
+        diag = None
+        clock = None
+        if diagnose:
+            diag = empty_r_diag()
+            diag["segment_before"] = read_host_snapshot()
+
+            def _clock(index, error, elapsed, total):
+                note_r_sample(
+                    diag,
+                    index,
+                    error,
+                    elapsed,
+                    total,
+                    time.time(),
+                    read_host_snapshot,
+                )
+
+            clock = _clock
         errors = self._stamp_and_send(
             "left",
             trajectory,
@@ -3922,7 +3962,10 @@ class FakePrintHead(Node):
             segment=(start, achieved),
             fault_watch=None,
             measure=lambda side: self._measured_tool_tip(side, "print_head"),
+            sample_clock=clock,
         )
+        if diagnose:
+            diag["segment_after"] = read_host_snapshot()
         peak = max(errors) if errors else float("inf")
         rms = (
             math.sqrt(sum(value * value for value in errors) / len(errors))
@@ -3932,7 +3975,7 @@ class FakePrintHead(Node):
         self._publish(
             f"tool segment done samples={len(errors)} peak_m={peak:.6f} rms_m={rms:.6f}"
         )
-        return {
+        result = {
             "peak_m": peak,
             "rms_m": rms,
             "samples": len(errors),
@@ -3943,10 +3986,36 @@ class FakePrintHead(Node):
             "start_nozzle_m": nozzle,
             "seed_joints": arrived,
         }
+        if diagnose:
+            result["diag"] = diag
+            result["errors"] = errors
+        return result
+
+    def _emit_r_diag(self, report_dir, diag, errors):
+        """Log check R timestamps after the segment measurement."""
+        times = diag.get("times") or []
+        sims = diag.get("sim") or []
+        lines = []
+        for index, error in enumerate(errors):
+            t_wall = times[index] if index < len(times) else float("nan")
+            t_sim = sims[index] if index < len(sims) else float("nan")
+            lines.append(format_r_sample_line(index, t_wall, t_sim, error))
+        path = os.path.join(report_dir, "r_samples.log")
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                if lines:
+                    handle.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            if diag.get("error") is None:
+                diag["error"] = type(exc).__name__
+        for line in lines:
+            print(f"print_head: {line}", flush=True)
+        self._publish(format_r_diag_summary(diag, errors))
 
     def _run_tool_swap(self):
         """Check R. Swap gripper for print_head, then trace a short segment."""
         report_dir = self._tool_dir("r")
+        before_snap = None
         try:
             if self._bays is None:
                 raise RuntimeError("tool dock is not set up")
@@ -3960,6 +4029,7 @@ class FakePrintHead(Node):
                 extra_topics=(SEAT_TOPIC,),
                 message_topics=SEAT_BAG_MESSAGES,
             )
+            before_snap = read_host_snapshot()
             result = execute_swap(
                 self._changer,
                 "left",
@@ -3969,7 +4039,14 @@ class FakePrintHead(Node):
             )
             if not result["ok"]:
                 raise RuntimeError(f"swap failed: {result}")
-            tracking = self._finish_tool_segment()
+            tracking = self._finish_tool_segment(diagnose=True)
+            errors = tracking.pop("errors")
+            diag = tracking.pop("diag")
+            diag["before"] = before_snap
+            try:
+                self._emit_r_diag(report_dir, diag, errors)
+            except Exception:
+                print("print_head: R diag emit failed", flush=True)
             attached, _world = self._scene_ids()
             attached_id = object_id("print_head") if object_id("print_head") in attached else None
             document = build_swap_report(
@@ -3982,6 +4059,10 @@ class FakePrintHead(Node):
                 self._dock_document(),
                 self._loop_goals,
             )
+            try:
+                document["diagnostics"] = public_r_diag(diag, errors)
+            except Exception:
+                print("print_head: R diag report failed", flush=True)
             document["scene_attached_ids"] = attached
             self._write_tool_files(
                 document,
@@ -4005,6 +4086,11 @@ class FakePrintHead(Node):
             )
         except Exception as exc:
             traceback.print_exc()
+            if before_snap is not None:
+                try:
+                    self._emit_r_diag(report_dir, {"before": before_snap}, [])
+                except Exception:
+                    print("print_head: R diag emit failed", flush=True)
             report_path = self._tool_report_path
             if not os.path.isfile(report_path):
                 self._write_json(
