@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Two bases, one shared part, one Gazebo world.
 
-The fleet launch is unchanged. Controller and Nav2 yaml use a
-coopfab_shared prefix so a fleet run cannot clobber them. The lane map
-stays at /tmp/coopfab_fleet_<name>_lane.yaml because the coordinator
-slot hardcodes that path and rewrites it before each Nav2 goal.
+The fleet launch starts lifecycle_bringup instead of nav2_lifecycle_manager.
+Controller and Nav2 yaml use a coopfab_shared prefix so a fleet run
+cannot clobber them. The lane map stays at
+/tmp/coopfab_fleet_<name>_lane.yaml because the coordinator slot
+hardcodes that path and rewrites it before each Nav2 goal.
 
 Arms spawn at the print seed. The zero pose points each nozzle into the
 other chassis, inside the 0.10 m arm-clearance proxy, before any arm

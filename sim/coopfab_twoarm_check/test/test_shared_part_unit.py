@@ -52,7 +52,6 @@ from coopfab_twoarm_check.shared_part import (
     LEGACY_EDGE_ERROR_B,
     NOMINAL_ERROR_A,
     NOMINAL_ERROR_B,
-    RETREAT_EXIT_S,
 )
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -365,6 +364,45 @@ class SharedPartUnitTest(unittest.TestCase):
         self.assertGreater(edge["disagreement_m"], 0.00045)
         self.assertLess(edge["disagreement_m"], ALIGN_DISAGREEMENT_M)
 
+    def test_alignment_injection_override_is_opt_in(self):
+        # The override replaces the table for one call. Nominal yaw stays.
+        chosen = injected_errors(
+            "AD",
+            override={
+                "base_a": (0.0, 0.0, 0.0),
+                "base_b": (0.0006, 0.0, 0.0),
+                "pair": (0.0, 0.0, 0.0),
+            },
+        )
+        self.assertEqual(chosen["base_b"], (0.0006, 0.0, 0.0))
+        for check in ("AD", "AF", "AG"):
+            self.assertEqual(injected_errors(check)["base_b"], NOMINAL_ERROR_B)
+            self.assertEqual(injected_errors(check)["base_b"][2], 0.00025)
+        self.assertEqual(injected_errors("AE")["base_b"], (0.003, 0.0, 0.0))
+        pose_a, pose_b = _park_poses()
+        points = reference_points()
+        job = SharedJob("AI", COMMIT)
+        self.assertEqual(job.errors["base_a"], (0.0, 0.0, 0.0))
+        self.assertEqual(job.errors["base_b"], (0.0006, 0.0, 0.0))
+        self.assertEqual(job.errors["pair"], (0.0, 0.0, 0.0))
+        readings = _readings_at(
+            pose_a,
+            pose_b,
+            error_a=job.errors["base_a"],
+            error_b=job.errors["base_b"],
+            error_pair=job.errors["pair"],
+        )
+        decision = alignment_decision(readings, 10.0, points)
+        self.assertFalse(decision["ok"])
+        self.assertEqual(decision["reason"], "inter_base_alignment")
+        self.assertAlmostEqual(decision["disagreement_m"], 0.0006, places=9)
+        self.assertGreater(decision["disagreement_m"], 0.0005)
+        commands = job.begin_arms(readings, 10.0)
+        self.assertEqual(commands, [])
+        self.assertEqual(job.arm_commands, [])
+        self.assertEqual(job.status, "refused")
+        self.assertEqual(job.reason, "inter_base_alignment")
+
     def test_stop_checkpoint_does_not_release_while_in_band(self):
         pose_a, pose_b = _park_poses()
         job = SharedJob("AG", COMMIT)
@@ -413,18 +451,19 @@ class SharedPartUnitTest(unittest.TestCase):
         job = SharedJob("AD", COMMIT)
         readings = _readings_at(pose_a, pose_b)
         self.assertEqual(job.request_lock("base_b", False, readings, 0.0), "granted")
+        # Literal 20 s. A mutant that changes RETREAT_EXIT_S must fail here.
         self.assertEqual(
-            job.note_band_pose("base_b", 0.072417, RETREAT_EXIT_S - 1e-9, 0.0),
+            job.note_band_pose("base_b", 0.072417, 20.0 - 1e-9, 0.0),
             "holding",
         )
-        decision = job.note_band_pose("base_b", 0.072417, RETREAT_EXIT_S, 0.0)
+        decision = job.note_band_pose("base_b", 0.072417, 20.0, 0.0)
         self.assertEqual(decision, "seam_lock_no_exit")
         self.assertEqual(job.lock.holder, "base_b")
         self.assertFalse(any(event["event"] == "release" for event in job.lock.events))
         kinds = [item["kind"] for item in job.events if item["kind"] == "seam_lock_no_exit"]
         self.assertEqual(kinds, ["seam_lock_no_exit"])
         # A second observation does not hang, does not release, and does not repeat.
-        self.assertEqual(job.note_band_pose("base_b", 0.072417, RETREAT_EXIT_S + 5.0, 0.0), "seam_lock_no_exit")
+        self.assertEqual(job.note_band_pose("base_b", 0.072417, 25.0, 0.0), "seam_lock_no_exit")
         self.assertEqual(job.lock.holder, "base_b")
         kinds = [item["kind"] for item in job.events if item["kind"] == "seam_lock_no_exit"]
         self.assertEqual(kinds, ["seam_lock_no_exit"])

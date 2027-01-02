@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launch test for checks AD, AE, AF, and AG. One shared-part bring-up.
+"""Launch test for checks AD, AE, AI, AF, and AG. One shared-part bring-up.
 
-AD drives both bases and prints the part. AE, AF, and AG reuse the
-parked poses. The test injects the alignment error's consequence, the
-base-motion command, and the dropout. It does not print the part itself.
+AD drives both bases and prints the part. AE, AI, AF, and AG reuse the
+parked poses. AI refuses a 0.6 mm alignment injection before any arm
+goal. The test injects the base-motion command and the dropout. It does
+not print the part itself.
 """
 
 import json
@@ -241,7 +242,7 @@ class TestSharedPartChecks(unittest.TestCase):
         self.assertGreaterEqual(len(report["seam"]["citation"]), 10)
         self.assertEqual(report["seam"]["parity"], "not_claimed")
 
-    def test_checks_ad_ae_af_ag(self):
+    def test_checks_ad_ae_ai_af_ag(self):
         self._spin_until(
             lambda: any(line == "shared ready" for line in self._status),
             READY_TIMEOUT_S,
@@ -276,6 +277,10 @@ class TestSharedPartChecks(unittest.TestCase):
         self._spin_until(_ae, CHECK_TIMEOUT_S, "check AE did not finish")
         self.assertTrue(refused_command["sent"], "AE refusal was not followed by a job command")
         self._assert_ae(self._load("AE"), self._done("AE"))
+
+        self._send("AI")
+        self._spin_until(lambda: self._done("AI"), CHECK_TIMEOUT_S, "check AI did not finish")
+        self._assert_ai(self._load("AI"), self._done("AI"))
 
         self._send("AF")
         twisted = {"done": False}
@@ -385,6 +390,27 @@ class TestSharedPartChecks(unittest.TestCase):
         owned = [item for item in report["stale"] if item["job_id"] == report["job_id"] and item["op"] == "stale_command"]
         self.assertGreaterEqual(len(owned), 1)
         self.assertTrue(all(not item["accepted"] and not item["checkpoint_changed"] for item in owned))
+
+    def _assert_ai(self, report, line):
+        self._assert_common(report)
+        self.assertTrue(report["pass"], report.get("reason"))
+        self.assertFalse(report["job_pass"])
+        self.assertEqual(report["status"], "refused")
+        self.assertEqual(report["reason"], "inter_base_alignment")
+        gap = report["alignment"]["disagreement_m"]
+        self.assertGreater(gap, 0.0005)
+        self.assertAlmostEqual(gap, 0.0006, places=6)
+        self.assertEqual(report["arm_goals"], 0)
+        self.assertEqual(report["arm_commands"], [])
+        for cell in report["cells"]:
+            self.assertEqual(cell["state"], "pending")
+            self.assertEqual(cell["coverage_samples"], 0)
+        self.assertTrue(any(item == "AI reused_parked_poses" for item in self._status))
+        fields = _fields(line)
+        self.assertEqual(fields["reason"], "inter_base_alignment")
+        self.assertAlmostEqual(float(fields["disagreement_m"]), 0.0006, places=6)
+        self.assertEqual(int(fields["arm_goals"]), 0)
+        self.assertEqual(int(fields["arm_goals"]), report["arm_goals"])
 
     def _assert_af(self, report):
         self._assert_common(report)

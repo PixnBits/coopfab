@@ -90,6 +90,16 @@ NOMINAL_ERROR_A = (-0.0001, 0.0, 0.0)
 NOMINAL_ERROR_B = (0.0001, 0.0001, 0.00025)
 LEGACY_EDGE_ERROR_A = (-0.0001, 0.0, 0.0)
 LEGACY_EDGE_ERROR_B = (0.0001, 0.0001, 0.001)
+# AI chooses this map through the injection override. A pure base_b
+# translation of 0.6 mm. The seam-point gap equals that length at any
+# park pose, just over the unchanged 0.5 mm budget. Nominal yaw is not
+# in this map.
+AI_INJECTION_M = 0.0006
+AI_ALIGNMENT_OVERRIDE = {
+    "base_a": (0.0, 0.0, 0.0),
+    "base_b": (AI_INJECTION_M, 0.0, 0.0),
+    "pair": (0.0, 0.0, 0.0),
+}
 STOP_TRAVEL_M = 0.025
 STOPPED_JOINT_SPEED_RAD_S = 0.05
 FORWARDED_MAG_M_S = 0.05
@@ -172,13 +182,33 @@ def budget_block():
     }
 
 
-def injected_errors(check):
-    """Deterministic local-frame errors for one check. Identity is (0, 0, 0)."""
+def _injection_map(override):
+    """Copy one ``{base_a, base_b, pair}`` error map. Each pose is (x, y, yaw)."""
+    mapped = {}
+    for key in ("base_a", "base_b", "pair"):
+        pose = override[key]
+        mapped[key] = (float(pose[0]), float(pose[1]), float(pose[2]))
+    return mapped
+
+
+def injected_errors(check, override=None):
+    """Deterministic local-frame errors for one check. Identity is (0, 0, 0).
+
+    ``override`` chooses the injection for this call. It is a map of
+    ``base_a``, ``base_b``, and ``pair`` poses ``(x_m, y_m, yaw_rad)`` and
+    it replaces the table only for this call. Omit it and AD, AF, and AG
+    keep the nominal 0.00025 rad yaw. Check AI selects
+    ``AI_ALIGNMENT_OVERRIDE`` when the caller does not pass its own map.
+    """
+    if check == "AI" and override is None:
+        override = AI_ALIGNMENT_OVERRIDE
+    if override is not None:
+        return _injection_map(override)
     if check == "AE":
-        return {"base_a": (0.0, 0.0, 0.0), "base_b": (0.003, 0.0, 0.0), "pair": (0.0, 0.0, 0.0)}
+        return _injection_map({"base_a": (0.0, 0.0, 0.0), "base_b": (0.003, 0.0, 0.0), "pair": (0.0, 0.0, 0.0)})
     if check in ("AD", "AF", "AG"):
-        return {"base_a": NOMINAL_ERROR_A, "base_b": NOMINAL_ERROR_B, "pair": (0.0, 0.0, 0.0)}
-    return {"base_a": (0.0, 0.0, 0.0), "base_b": (0.0, 0.0, 0.0), "pair": (0.0, 0.0, 0.0)}
+        return _injection_map({"base_a": NOMINAL_ERROR_A, "base_b": NOMINAL_ERROR_B, "pair": (0.0, 0.0, 0.0)})
+    return _injection_map({"base_a": (0.0, 0.0, 0.0), "base_b": (0.0, 0.0, 0.0), "pair": (0.0, 0.0, 0.0)})
 
 
 def _rotate_part(point):
@@ -681,7 +711,7 @@ class SharedJob:
     def __init__(self, check, commit, errors=None, job_id=None):
         self.check = check
         self.commit = commit
-        self.errors = injected_errors(check) if errors is None else errors
+        self.errors = injected_errors(check, override=errors)
         self.job_id = job_id or f"{check.lower()}-{uuid.uuid4().hex[:12]}"
         self.part_id = PART_ID
         self.generation = 1
