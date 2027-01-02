@@ -49,7 +49,15 @@ from coopfab_twoarm_check.fleet_logic import (
     accept_fleet_command,
     detection_within_bound,
     heartbeat_lost,
+    STATE_ACTIVE,
+    STATE_INACTIVE,
+    STATE_UNCONFIGURED,
+    TRANSITION_ACTIVATE,
+    TRANSITION_CONFIGURE,
+    bringup_order,
     lifecycle_poll_stale,
+    lifecycle_transition_reason,
+    transition_decision,
     localization_decision,
     mid_print_dropout,
     missing_fleet_readiness,
@@ -309,6 +317,44 @@ class TestFleetReadiness(unittest.TestCase):
         self.assertFalse(lifecycle_poll_stale(None, 2.0))
         self.assertFalse(lifecycle_poll_stale(0.0, 1.9))
         self.assertTrue(lifecycle_poll_stale(0.0, 2.0))
+
+    def test_discarded_change_state_uses_the_node_state(self):
+        # accept-fix-1: planner_server finished configure and the RMW
+        # discarded the change_state reply. The manager waited forever.
+        # The state is the result. The transition is not sent again.
+        self.assertEqual(
+            transition_decision(STATE_INACTIVE, STATE_INACTIVE, None, False),
+            "done",
+        )
+        self.assertEqual(
+            transition_decision(STATE_UNCONFIGURED, STATE_INACTIVE, None, False),
+            "wait",
+        )
+        self.assertEqual(
+            transition_decision(STATE_UNCONFIGURED, STATE_INACTIVE, False, False),
+            "lifecycle_transition",
+        )
+        self.assertEqual(
+            transition_decision(STATE_UNCONFIGURED, STATE_INACTIVE, None, True),
+            "lifecycle_transition",
+        )
+        self.assertEqual(
+            transition_decision(STATE_ACTIVE, STATE_ACTIVE, None, True),
+            "done",
+        )
+        steps = bringup_order(["map_server", "planner_server", "bt_navigator"])
+        self.assertEqual(
+            [step[1] for step in steps],
+            [TRANSITION_CONFIGURE] * 3 + [TRANSITION_ACTIVATE] * 3,
+        )
+        self.assertIn(
+            "lifecycle_transition: planner_server configure",
+            lifecycle_transition_reason("planner_server", TRANSITION_CONFIGURE, STATE_UNCONFIGURED),
+        )
+        self.assertIn(
+            "last unknown",
+            lifecycle_transition_reason("bt_navigator", TRANSITION_ACTIVATE, None),
+        )
 
     def test_repeated_command_does_not_start_twice(self):
         queued = []

@@ -53,6 +53,10 @@ Decisions:
 - `ALIGN_DISAGREEMENT_M` stays 0.0005 m. The nominal AD gap of about 0.000486 m is the injected base_b yaw of 0.001 rad evaluated at the seam points. That was not an edge test. Nominal AD/AF/AG yaw is 0.00025 rad, which is about 0.000197 m at the park poses, under half the budget. The old injection stays as a labelled unit case.
 - Dev-13 proved both band exits and then failed `reason=seam` on the second joint, gap 0.001112 m. The last 0.05 s sample of `base_a-inner-0` sat at x −0.006770, 0.770 mm short of the joint, and the 0.5 mm dedupe dropped the tip-hold arrival that fell between that sample and the cell end. `SEAM_TOLERANCE_M` stays 0.001 m. The cell finish pose is the scored endpoint.
 
+## Follow-up after accept-fix-1
+
+accept-fix-1 failed before the seam lock. base_b's Nav2 stack became active. base_a's `lifecycle_manager` logged `Configuring planner_server`, the planner finished configuring, and the RMW logged `failed to send response to /base_a/planner_server/change_state (timeout): client will not receive response`. Nav2 then waits on that reply with no timeout, so the rest of base_a never activated. The same hang happened on the shared-part launch. The 180 s cap stays. Floor, fleet, and shared bring-up send each transition once and treat get_state as the result. A discarded reply is not a second request. A node that never reaches the state fails as `lifecycle_transition` inside the same 180 s cap.
+
 ## Out of scope
 
 Hardware, real localization, automatic resume, extra packages, suite split, merge. A–AC budgets, including check R at 0.0017 m, stay unchanged.

@@ -352,8 +352,8 @@ def generate_launch_description():
                     _nav("nav2_behaviors", "behavior_server", "behavior_server", cmd_remap),
                     _nav("nav2_bt_navigator", "bt_navigator", "bt_navigator", odom_remap),
                     _nav(
-                        "nav2_lifecycle_manager",
-                        "lifecycle_manager",
+                        "coopfab_twoarm_check",
+                        "lifecycle_bringup",
                         f"lifecycle_manager_{name}",
                         [],
                     ),
