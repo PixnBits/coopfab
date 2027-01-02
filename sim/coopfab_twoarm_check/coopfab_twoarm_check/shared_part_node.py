@@ -66,6 +66,7 @@ from coopfab_twoarm_check.floor_geom import (
 from coopfab_twoarm_check.loop import read_commit
 from coopfab_twoarm_check.shared_align import synthesize_readings
 from coopfab_twoarm_check.shared_part import (
+    AI_INJECTION_M,
     ALIGN_DISAGREEMENT_M,
     CHECKPOINT_WRITE_S,
     COVERAGE_MIN,
@@ -103,7 +104,7 @@ from coopfab_twoarm_check.shared_part import (
 SHARED_STATUS = "/coopfab/shared_status"
 SHARED_COMMAND = "/coopfab/shared_command"
 SHARED_INJECT = "/coopfab/shared_inject"
-CHECKS = ("AD", "AE", "AF", "AG")
+CHECKS = ("AD", "AE", "AF", "AG", "AI")
 # Leave twenty seconds for the report write inside the 420 s check limit.
 CHECK_WALL_S = CHECK_LIMIT_S - 20.0
 ARM_WAIT_WALL_S = 30.0
@@ -464,6 +465,7 @@ class SharedPartCoordinator(FleetCoordinator):
             "settle": self._tick_settle,
             "gate": self._tick_gate,
             "ae": self._tick_ae,
+            "ai": self._tick_ai,
             "print": self._tick_print,
             "stopping": self._tick_stop,
             "observe": self._tick_observe,
@@ -599,6 +601,8 @@ class SharedPartCoordinator(FleetCoordinator):
                 if self._check == "AE":
                     self._step = "ae"
                     self._ae_wall = time.monotonic()
+                elif self._check == "AI":
+                    self._step = "ai"
                 else:
                     self._step = "gate"
                     self._gate_wall = time.monotonic()
@@ -659,6 +663,23 @@ class SharedPartCoordinator(FleetCoordinator):
         if not self._refused_command_rejected():
             if time.monotonic() - (self._ae_wait_wall or time.monotonic()) > ARM_WAIT_WALL_S:
                 self._finish_shared(False, "refused_command")
+            return
+        passed, reason = self._score()
+        self._finish_shared(passed, reason)
+
+    def _tick_ai(self, now):
+        """Refuse the just-over-budget injection before any arm goal.
+
+        The settle already confirmed AD's parked poses. This step does
+        not drive and does not wait on an arm server.
+        """
+        readings = self._current_readings(now)
+        self._decision = self._job.evaluate(readings, now, truth_poses=self._truth_poses())
+        self._truth = self._job.truth
+        self._align_log.append({"decision": self._decision, "truth": self._truth})
+        commands = self._job.begin_arms(readings, now)
+        if commands or self._job.reason != "inter_base_alignment":
+            self._finish_shared(False, self._job.reason or "arm_command_on_refusal")
             return
         passed, reason = self._score()
         self._finish_shared(passed, reason)
@@ -1298,6 +1319,10 @@ class SharedPartCoordinator(FleetCoordinator):
         extra = ""
         if kind == "AE" and self._ae_t0 is not None:
             extra = f" t0={self._ae_t0:.3f} t1={(self._ae_t1 or self._now()):.3f}"
+        if kind == "AI":
+            gap = None if self._decision is None else self._decision.get("disagreement_m")
+            gap_text = "-" if gap is None else f"{gap:.6f}"
+            extra = f" disagreement_m={gap_text} arm_goals={self._arm_goal_delta()}"
         if kind == "AG" and getattr(self, "_both_stopped_t", None) is not None:
             extra = f" t_stop={self._both_stopped_t:.3f} t_end={(self._observe_t1 or self._now()):.3f}"
         job_pass = False if self._job is None else bool(self._job.job_pass)
@@ -1329,6 +1354,8 @@ class SharedPartCoordinator(FleetCoordinator):
             return self._score_ad(common_ok, common_reason)
         if self._check == "AE":
             return self._score_ae(common_ok, common_reason)
+        if self._check == "AI":
+            return self._score_ai(common_ok, common_reason)
         if self._check == "AF":
             return self._score_af(common_ok, common_reason)
         if self._check == "AG":
@@ -1408,6 +1435,21 @@ class SharedPartCoordinator(FleetCoordinator):
             return False, "no_motion_window"
         if not self._refused_command_rejected():
             return False, "refused_command"
+        return True, "inter_base_alignment"
+
+    def _score_ai(self, common_ok, common_reason):
+        if not common_ok:
+            return False, common_reason
+        if self._job.status != "refused" or self._job.reason != "inter_base_alignment" or self._job.job_pass:
+            return False, self._job.reason or "inter_base_alignment"
+        gap = None if self._decision is None else self._decision.get("disagreement_m")
+        # A pure translation's seam-point gap equals the injected length.
+        if gap is None or gap <= ALIGN_DISAGREEMENT_M or abs(gap - AI_INJECTION_M) > 1e-9:
+            return False, "inter_base_alignment"
+        if self._arm_goal_delta() != 0 or self._job.arm_commands:
+            return False, "arm_moved"
+        if any(self._job.deposits[cell["id"]] for cell in self._job.cells):
+            return False, "extrusion"
         return True, "inter_base_alignment"
 
     def _score_af(self, common_ok, common_reason):
