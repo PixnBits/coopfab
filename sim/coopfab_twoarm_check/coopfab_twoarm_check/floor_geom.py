@@ -186,7 +186,7 @@ def _jacobian_step(joints, delta):
     return min_norm_dq(columns, delta)
 
 
-def walk_line(seed, start, end, tube_m=0.008, progress_m=0.0004):
+def walk_line(seed, start, end, tube_m=0.008, progress_m=0.0004, arrive_m=0.0015):
     """Walk the nozzle from ``start`` toward ``end``. Return samples and the end pose.
 
     Samples are joint tuples. The first sample is ``seed``. A step that
@@ -203,7 +203,7 @@ def walk_line(seed, start, end, tube_m=0.008, progress_m=0.0004):
         updated = False
         for _inner in range(4):
             current = fk_nozzle(joints)
-            if dist3(current, target) <= 0.0015:
+            if dist3(current, target) <= arrive_m:
                 break
             delta = tuple(target[i] - current[i] for i in range(3))
             step = _jacobian_step(joints, delta)
