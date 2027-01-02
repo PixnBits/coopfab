@@ -39,6 +39,20 @@ Budgets stay at the handoff values. Measured on the passing targeted run, not lo
 - AG heartbeat loss 1.002 s after the last beat, checkpoint 0.032 s after both arms stopped.
 - Targeted AD–AH wall 101.63 s. A full A–AH run should stay under 1600 s.
 
+## Follow-up after accept-1
+
+Accept-1 failed AD with `seam_lock`: grants 2, releases 1, violations empty. base_b's nozzle was at part x 0.072 m when the retreat was declared done. The band is `|x| <= 0.130` m. The last retreat target is x 0.140 m. The trajectory result arrived short of that target, and the 1.5 s tip hold counted as segment completion. That timer is not a band exit.
+
+Decisions:
+
+- Release the seam lock only when the holder's measured part-x is outside the band. A checkpoint, a command, and a timer do not release it. `clear_lock_after_stop` records the holder and leaves the lock held.
+- The next grant waits while the lock is held. The holder clears only on that measured exit.
+- A retreat that is still inside after 20 s of sim time fails with `seam_lock_no_exit`. The arm is stopped. The lock is not released. An action that ends inside the band continues from the measured joints toward the same target until that bound.
+- A dropout while the lock is held records the holder, does not release, and stops the survivor with no reassignment and no base motion.
+- AH covers four orderings: checkpoint while the holder is in the band, the accept-1 short retreat before the next grant, the no-exit bound, and dropout while holding.
+- `ALIGN_DISAGREEMENT_M` stays 0.0005 m. The nominal AD gap of about 0.000486 m is the injected base_b yaw of 0.001 rad evaluated at the seam points. That was not an edge test. Nominal AD/AF/AG yaw is 0.00025 rad, which is about 0.000197 m at the park poses, under half the budget. The old injection stays as a labelled unit case.
+- Dev-13 proved both band exits and then failed `reason=seam` on the second joint, gap 0.001112 m. The last 0.05 s sample of `base_a-inner-0` sat at x −0.006770, 0.770 mm short of the joint, and the 0.5 mm dedupe dropped the tip-hold arrival that fell between that sample and the cell end. `SEAM_TOLERANCE_M` stays 0.001 m. The cell finish pose is the scored endpoint.
+
 ## Out of scope
 
-Hardware, real localization, automatic resume, extra packages, suite split, merge.
+Hardware, real localization, automatic resume, extra packages, suite split, merge. A–AC budgets, including check R at 0.0017 m, stay unchanged.

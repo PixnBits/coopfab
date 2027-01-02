@@ -81,6 +81,15 @@ SIMULTANEOUS_EXTRUDE_S = 0.5
 SURVIVOR_STOP_S = DROPOUT_STOP_S
 CHECKPOINT_WRITE_S = 2.0
 SEAM_LOCK_WAIT_S = AA2_FAIL_S
+# Failure bound for a retreat that never leaves the seam band. Not a release.
+# The outside retreat is about 7 s at 0.02 m/s; this leaves one continuation.
+RETREAT_EXIT_S = 20.0
+# Nominal AD/AF/AG yaw is 0.00025 rad (about 0.000197 m at the seam points).
+# The old 0.001 rad yaw is the labelled edge, about 0.000486 m.
+NOMINAL_ERROR_A = (-0.0001, 0.0, 0.0)
+NOMINAL_ERROR_B = (0.0001, 0.0001, 0.00025)
+LEGACY_EDGE_ERROR_A = (-0.0001, 0.0, 0.0)
+LEGACY_EDGE_ERROR_B = (0.0001, 0.0001, 0.001)
 STOP_TRAVEL_M = 0.025
 STOPPED_JOINT_SPEED_RAD_S = 0.05
 FORWARDED_MAG_M_S = 0.05
@@ -150,6 +159,7 @@ def budget_block():
         "survivor_stop_s": SURVIVOR_STOP_S,
         "checkpoint_write_s": CHECKPOINT_WRITE_S,
         "seam_lock_wait_s": SEAM_LOCK_WAIT_S,
+        "retreat_exit_s": RETREAT_EXIT_S,
         "stop_travel_m": STOP_TRAVEL_M,
         "stopped_joint_speed_rad_s": STOPPED_JOINT_SPEED_RAD_S,
         "forwarded_mag_m_s": FORWARDED_MAG_M_S,
@@ -164,12 +174,10 @@ def budget_block():
 
 def injected_errors(check):
     """Deterministic local-frame errors for one check. Identity is (0, 0, 0)."""
-    small_a = (-0.0001, 0.0, 0.0)
-    small_b = (0.0001, 0.0001, 0.001)
     if check == "AE":
         return {"base_a": (0.0, 0.0, 0.0), "base_b": (0.003, 0.0, 0.0), "pair": (0.0, 0.0, 0.0)}
     if check in ("AD", "AF", "AG"):
-        return {"base_a": small_a, "base_b": small_b, "pair": (0.0, 0.0, 0.0)}
+        return {"base_a": NOMINAL_ERROR_A, "base_b": NOMINAL_ERROR_B, "pair": (0.0, 0.0, 0.0)}
     return {"base_a": (0.0, 0.0, 0.0), "base_b": (0.0, 0.0, 0.0), "pair": (0.0, 0.0, 0.0)}
 
 
@@ -270,6 +278,29 @@ def geometry_hash(cells=None):
 
 def in_seam_band(part_x):
     return abs(float(part_x)) <= SEAM_BAND_X_M
+
+
+def band_exit_decision(holder, arm, part_x, now_s, started_s, limit_s=RETREAT_EXIT_S):
+    """Decide a retreat observation from the measured pose.
+
+    ``released`` only when ``arm`` holds the lock and ``part_x`` is outside
+    the seam band. ``seam_lock_no_exit`` when that pose is still inside as
+    the bound passes. Otherwise ``holding``.
+
+    A checkpoint, a command, and a timer are not inputs. None of them is a
+    release. The bound is a failure, not a release.
+    """
+    outside = part_x is not None and not in_seam_band(part_x)
+    if holder == arm and outside:
+        return "released"
+    overdue = (
+        holder == arm
+        and started_s is not None
+        and (float(now_s) - float(started_s)) >= float(limit_s)
+    )
+    if overdue and not outside:
+        return "seam_lock_no_exit"
+    return "holding"
 
 
 def part_point_to_world(point, part_pose=PART_POSE):
@@ -509,6 +540,21 @@ def polyline_length(points):
     return sum(dist3(left, right) for left, right in zip(points, points[1:]))
 
 
+def record_cell_endpoint(points, world):
+    """Append the pose where the cell finished. Scoring reads the last deposit.
+
+    Samples are 0.05 s apart. The tip hold can accept the cell between two
+    samples, inside 0.5 mm of the cell end and still inside 0.5 mm of the
+    previous sample. Dropping that pose makes the seam gap use the short
+    sample. A pose already stored is not duplicated.
+    """
+    if world is None:
+        return points
+    if not points or dist3(points[-1], world) > 1e-9:
+        points.append(world)
+    return points
+
+
 def score_cell(cell, deposits):
     """Tracking and coverage for one cell. Deposits of other cells are ignored."""
     commanded = [cell["start"], cell["end"]]
@@ -696,6 +742,8 @@ class SharedJob:
 
         A peer still in the band is a refusal and is not a lock violation.
         The coordinator waits instead of granting over the peer.
+        The next grant also waits while this lock is held. Only a measured
+        band exit clears the holder.
         """
         decision = self.evaluate(readings, now_s)
         if not decision["ok"]:
@@ -718,17 +766,39 @@ class SharedJob:
         return "granted"
 
     def clear_lock_after_stop(self):
-        """Drop the lock once both arms have stopped. Records who held it."""
-        holder = self.lock.holder
-        self.holder_at_stop = holder
-        if holder is not None:
-            self.lock.release(holder)
-        return holder
+        """Record the holder. A stop or a checkpoint does not release the lock."""
+        self.holder_at_stop = self.lock.holder
+        return self.holder_at_stop
 
     def release_lock(self, arm, nozzle_part_x):
         if in_seam_band(nozzle_part_x):
             return False
         return self.lock.release(arm)
+
+    def note_band_pose(self, arm, part_x, now_s, started_s, limit_s=RETREAT_EXIT_S):
+        """Apply ``band_exit_decision`` and release only on a proven exit."""
+        decision = band_exit_decision(self.lock.holder, arm, part_x, now_s, started_s, limit_s)
+        if decision == "released":
+            if not self.release_lock(arm, part_x):
+                return "holding"
+            self.events.append(
+                {"kind": "band_exit", "arm": arm, "part_x": float(part_x), "t": float(now_s)}
+            )
+            return "released"
+        if decision == "seam_lock_no_exit":
+            if not any(
+                item.get("kind") == "seam_lock_no_exit" and item.get("arm") == arm for item in self.events
+            ):
+                self.events.append(
+                    {
+                        "kind": "seam_lock_no_exit",
+                        "arm": arm,
+                        "part_x": None if part_x is None else float(part_x),
+                        "t": float(now_s),
+                    }
+                )
+            return "seam_lock_no_exit"
+        return "holding"
 
     def note_base_event(self, kind):
         decision = base_motion_decision(self.printing, kind)

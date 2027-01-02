@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from coopfab_twoarm_check.coop import CLEARANCE_THRESHOLD_M, interlocking_reason
-from coopfab_twoarm_check.floor_geom import PRINT_SEED, fk_nozzle
+from coopfab_twoarm_check.floor_geom import PRINT_SEED, dist3, fk_nozzle
 from coopfab_twoarm_check.shared_align import (
     ALIGN_DISAGREEMENT_M,
     alignment_decision,
@@ -34,6 +34,9 @@ from coopfab_twoarm_check.shared_part import (
     generator_cells,
     geometry_hash,
     in_station_window,
+    joint_metrics,
+    record_cell_endpoint,
+    injected_errors,
     load_checkpoint,
     owners_are_exclusive,
     park_pose,
@@ -45,6 +48,11 @@ from coopfab_twoarm_check.shared_part import (
     SharedJob,
     BASE_A_WAYPOINT,
     BASE_B_WAYPOINT,
+    LEGACY_EDGE_ERROR_A,
+    LEGACY_EDGE_ERROR_B,
+    NOMINAL_ERROR_A,
+    NOMINAL_ERROR_B,
+    RETREAT_EXIT_S,
 )
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -324,6 +332,176 @@ class SharedPartUnitTest(unittest.TestCase):
         success = apply_nav_result(1, "succeeded")
         self.assertTrue(success["ok"])
         self.assertFalse(success["resend"])
+
+    def test_nominal_alignment_margin_and_labelled_edge(self):
+        pose_a, pose_b = _park_poses()
+        points = reference_points()
+        errors = injected_errors("AD")
+        self.assertEqual(errors["base_a"], NOMINAL_ERROR_A)
+        self.assertEqual(errors["base_b"], NOMINAL_ERROR_B)
+        self.assertEqual(ALIGN_DISAGREEMENT_M, 0.0005)
+        nominal = alignment_decision(
+            _readings_at(pose_a, pose_b, error_a=errors["base_a"], error_b=errors["base_b"]),
+            10.0,
+            points,
+        )
+        self.assertTrue(nominal["ok"], nominal)
+        self.assertAlmostEqual(nominal["disagreement_m"], 0.000196521, places=9)
+        self.assertLess(nominal["disagreement_m"], 0.5 * ALIGN_DISAGREEMENT_M)
+        # Labelled edge: the previous nominal injection. It is the geometry of
+        # a 0.001 rad yaw at the seam points, about 14 µm under the budget.
+        edge = alignment_decision(
+            _readings_at(
+                pose_a,
+                pose_b,
+                error_a=LEGACY_EDGE_ERROR_A,
+                error_b=LEGACY_EDGE_ERROR_B,
+            ),
+            10.0,
+            points,
+        )
+        self.assertTrue(edge["ok"], edge)
+        self.assertAlmostEqual(edge["disagreement_m"], 0.000486194, places=9)
+        self.assertGreater(edge["disagreement_m"], 0.00045)
+        self.assertLess(edge["disagreement_m"], ALIGN_DISAGREEMENT_M)
+
+    def test_stop_checkpoint_does_not_release_while_in_band(self):
+        pose_a, pose_b = _park_poses()
+        job = SharedJob("AG", COMMIT)
+        readings = _readings_at(pose_a, pose_b)
+        self.assertEqual(job.request_lock("base_a", False, readings, 1.0), "granted")
+        # dev-10: stop and checkpoint while the holder is still in the band.
+        self.assertEqual(job.note_band_pose("base_a", 0.0, 2.0, 1.0), "holding")
+        self.assertEqual(job.clear_lock_after_stop(), "base_a")
+        self.assertEqual(job.lock.holder, "base_a")
+        self.assertEqual(job.holder_at_stop, "base_a")
+        self.assertFalse(any(event["event"] == "release" for event in job.lock.events))
+        # A command is not a release.
+        self.assertTrue(job.accept_message(job.generation, job.job_id, "stale_command"))
+        self.assertEqual(job.lock.holder, "base_a")
+        # A timer with no retreat start is not a release.
+        self.assertEqual(job.note_band_pose("base_a", 0.0, 999.0, None), "holding")
+        mapped = job.lock.holder
+        job.lock.holder = "left"
+        try:
+            job.lock.observe(True, False)
+        finally:
+            job.lock.holder = mapped
+        self.assertEqual(job.lock.violations, [])
+        self.assertEqual(job.lock.holder, "base_a")
+
+    def test_accept1_retreat_waits_for_band_exit_before_next_grant(self):
+        pose_a, pose_b = _park_poses()
+        job = SharedJob("AD", COMMIT)
+        readings = _readings_at(pose_a, pose_b)
+        self.assertEqual(job.request_lock("base_a", False, readings, 1.0), "granted")
+        self.assertEqual(job.note_band_pose("base_a", -0.140, 2.0, 1.0), "released")
+        self.assertEqual(job.request_lock("base_b", False, readings, 3.0), "granted")
+        # accept-1: the retreat action ended at the measured nozzle, still in band.
+        self.assertEqual(job.note_band_pose("base_b", 0.072417, 10.0, 3.0), "holding")
+        self.assertEqual(job.lock.holder, "base_b")
+        releases = [event for event in job.lock.events if event["event"] == "release"]
+        self.assertEqual([event["arm"] for event in releases], ["base_a"])
+        # The peer can already be outside. The next grant waits on the exit.
+        self.assertEqual(job.request_lock("base_a", False, readings, 10.0), "refused")
+        self.assertEqual(job.note_band_pose("base_b", 0.140, 12.0, 3.0), "released")
+        self.assertIsNone(job.lock.holder)
+        self.assertEqual(job.request_lock("base_a", False, readings, 12.0), "granted")
+
+    def test_retreat_that_never_exits_fails_within_bound(self):
+        pose_a, pose_b = _park_poses()
+        job = SharedJob("AD", COMMIT)
+        readings = _readings_at(pose_a, pose_b)
+        self.assertEqual(job.request_lock("base_b", False, readings, 0.0), "granted")
+        self.assertEqual(
+            job.note_band_pose("base_b", 0.072417, RETREAT_EXIT_S - 1e-9, 0.0),
+            "holding",
+        )
+        decision = job.note_band_pose("base_b", 0.072417, RETREAT_EXIT_S, 0.0)
+        self.assertEqual(decision, "seam_lock_no_exit")
+        self.assertEqual(job.lock.holder, "base_b")
+        self.assertFalse(any(event["event"] == "release" for event in job.lock.events))
+        kinds = [item["kind"] for item in job.events if item["kind"] == "seam_lock_no_exit"]
+        self.assertEqual(kinds, ["seam_lock_no_exit"])
+        # A second observation does not hang, does not release, and does not repeat.
+        self.assertEqual(job.note_band_pose("base_b", 0.072417, RETREAT_EXIT_S + 5.0, 0.0), "seam_lock_no_exit")
+        self.assertEqual(job.lock.holder, "base_b")
+        kinds = [item["kind"] for item in job.events if item["kind"] == "seam_lock_no_exit"]
+        self.assertEqual(kinds, ["seam_lock_no_exit"])
+
+    def test_dropout_while_holding_records_lock_and_stops(self):
+        pose_a, pose_b = _park_poses()
+        job = SharedJob("AG", COMMIT)
+        readings = _readings_at(pose_a, pose_b)
+        job.printing = True
+        self.assertEqual(job.request_lock("base_a", False, readings, 1.0), "granted")
+        job.mark_completed("base_a-outer")
+        job.mark_completed("base_b-outer")
+        job.mark_active("base_a", "base_a-inner-0")
+        before = list(job.arm_commands)
+        decision = job.note_dropout("base_b")
+        self.assertEqual(decision["reason"], "peer_dropout")
+        self.assertEqual(decision["status"], "interrupted")
+        self.assertFalse(decision["move_bases"])
+        self.assertFalse(decision["reassign"])
+        self.assertFalse(decision["complete_part"])
+        self.assertTrue(decision["resumable"])
+        self.assertEqual(job.lock.holder, "base_a")
+        self.assertEqual(job.holder_at_stop, "base_a")
+        self.assertEqual(job.status, "interrupted")
+        self.assertTrue(job.resumable)
+        self.assertFalse(job.job_pass)
+        self.assertFalse(job.printing)
+        self.assertEqual(job.arm_commands, before)
+        self.assertFalse(any(event["event"] == "release" for event in job.lock.events))
+        self.assertEqual(job.cell("base_a-inner-0")["state"], "interrupted")
+        document = job.snapshot(
+            {"base_a": pose_a, "base_b": pose_b},
+            {"base_a": PRINT_SEED, "base_b": PRINT_SEED},
+            {"base_a": (0.0, 0.0, 0.01), "base_b": (0.2, 0.0, 0.01)},
+            {"injection": 20.0, "last_heartbeat": 20.2, "detection": 21.0, "stop": 21.4},
+        )
+        self.assertEqual(document["lock_holder_at_stop"], "base_a")
+        self.assertEqual(document["seam_lock_history"][0]["event"], "grant")
+        self.assertEqual(document["seam_lock_history"][0]["arm"], "base_a")
+        self.assertTrue(all(item["event"] != "release" for item in document["seam_lock_history"]))
+
+    def test_finish_pose_between_samples_is_the_scored_endpoint(self):
+        # dev-13: the last 0.05 s sample of base_a-inner-0 sat 0.770 mm short
+        # of the joint. The tip hold accepts a pose inside 0.5 mm of the end.
+        # That pose can also sit inside 0.5 mm of the short sample. The seam
+        # budget stays 1 mm, so the scored endpoint has to be the finish pose.
+        nominal = [-0.006, -0.01, 0.011631130004777002]
+        other_nominal = [0.006, 0.01, 0.011631130004777002]
+        cells = [
+            {"id": "base_a-inner-2", "owner": "base_a", "end": other_nominal},
+            {"id": "base_b-inner-0", "owner": "base_b", "end": other_nominal},
+            {"id": "base_b-inner-2", "owner": "base_b", "end": nominal},
+            {"id": "base_a-inner-0", "owner": "base_a", "end": nominal},
+        ]
+        short = [-0.00676975668211429, -0.009992319014383827, 0.011668676772648288]
+        # Inside the 0.5 mm tip-hold ball and inside 0.5 mm of the short sample.
+        arrival = [-0.00645, -0.009992319014383827, 0.011668676772648288]
+        peer = [-0.005674173711548141, -0.009802812281638967, 0.011658765125391345]
+        deposits = {
+            "base_a-inner-2": [other_nominal],
+            "base_b-inner-0": [other_nominal],
+            "base_b-inner-2": [peer],
+            "base_a-inner-0": [short],
+        }
+        self.assertLess(dist3(short, arrival), 0.0005)
+        self.assertLess(dist3(arrival, nominal), 0.0005)
+        before = joint_metrics(cells, deposits)[1]
+        self.assertGreater(before["gap_m"], 0.001)
+        self.assertFalse(before["pass"])
+        record_cell_endpoint(deposits["base_a-inner-0"], arrival)
+        after = joint_metrics(cells, deposits)[1]
+        self.assertEqual(after["cell_ids"], ["base_b-inner-2", "base_a-inner-0"])
+        self.assertLessEqual(after["gap_m"], 0.001)
+        self.assertTrue(after["pass"], after)
+        record_cell_endpoint(deposits["base_a-inner-0"], arrival)
+        record_cell_endpoint(deposits["base_a-inner-0"], None)
+        self.assertEqual(len(deposits["base_a-inner-0"]), 2)
 
 
 if __name__ == "__main__":

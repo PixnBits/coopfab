@@ -83,11 +83,13 @@ from coopfab_twoarm_check.shared_part import (
     STOPPED_JOINT_SPEED_RAD_S,
     SURVIVOR_STOP_S,
     SharedJob,
+    band_exit_decision,
     budget_block,
     in_seam_band,
     in_station_window,
     joint_metrics,
     load_checkpoint,
+    record_cell_endpoint,
     mount_world,
     path_in_arm,
     score_cell,
@@ -713,11 +715,19 @@ class SharedPartCoordinator(FleetCoordinator):
         slot = self._slots[name]
         if state is None or state["mode"] in ("hold", "outer_done", "wait", "lock", "done", "frozen"):
             return
+        if state["mode"] == "retreat":
+            if state.get("retreat_t0") is None:
+                state["retreat_t0"] = now
+            if self._retreat_overdue(name, now):
+                return
         if state.get("settling"):
             if getattr(slot, "_shared_cancel", False) or slot.failsafe or self._arm_fault is not None:
                 state["settling"] = False
                 state["extruding"] = False
                 state["mode"] = "frozen"
+                return
+            if state["mode"] == "retreat":
+                self._retreat_after_action(name, now)
                 return
             self._tick_tip_hold(name, now)
             return
@@ -755,6 +765,118 @@ class SharedPartCoordinator(FleetCoordinator):
             state["settling"] = False
             state["extruding"] = False
             self._on_segment_done(name)
+
+    def _retreat_overdue(self, name, now):
+        """Fail when the bound passes and the holder is still inside the band.
+
+        A pose that is outside mid-segment is not an exit. The segment can
+        swing back in. The bound itself is not a release.
+        """
+        state = self._motion[name]
+        part_x = self._part_x(name)
+        decision = band_exit_decision(
+            self._job.lock.holder, name, part_x, now, state.get("retreat_t0")
+        )
+        if decision != "seam_lock_no_exit":
+            return False
+        self._job.note_band_pose(name, part_x, now, state.get("retreat_t0"))
+        self._publish_retreat(name, "seam_lock_no_exit", part_x)
+        self._arm_fault = (name, "seam_lock_no_exit")
+        self._begin_stop("seam_lock_no_exit", checkpoint=False)
+        return True
+
+    def _retreat_after_action(self, name, now):
+        """The retreat action finished. Release only from the measured pose."""
+        state = self._motion[name]
+        if state.get("retreat_t0") is None:
+            state["retreat_t0"] = now
+        # The exit event belongs to the holder. Anyone else goes to the seed
+        # without releasing and without waiting out the bound.
+        if self._job.lock.holder != name:
+            state["settling"] = False
+            state["extruding"] = False
+            state["mode"] = "seed"
+            state["sent"] = False
+            state["flying"] = False
+            return
+        part_x = self._part_x(name)
+        decision = self._job.note_band_pose(name, part_x, now, state.get("retreat_t0"))
+        state["settling"] = False
+        state["extruding"] = False
+        if decision == "released":
+            self._replan_seed(name)
+            if self._arm_fault is not None:
+                return
+            state["mode"] = "seed"
+            state["sent"] = False
+            state["flying"] = False
+            self._timeline.append({"kind": "band_exit", "arm": name, "t": now, "part_x": part_x})
+            self._publish_retreat(name, "band_exit", part_x)
+            return
+        if decision == "seam_lock_no_exit":
+            self._publish_retreat(name, "seam_lock_no_exit", part_x)
+            self._arm_fault = (name, "seam_lock_no_exit")
+            self._begin_stop("seam_lock_no_exit", checkpoint=False)
+            return
+        # Still inside. An action end is not an exit. Play the next planned
+        # segment. Re-plan only after the last segment ends inside the band.
+        if state["retreat_i"] + 1 < len(state["retreats"]):
+            state["retreat_i"] += 1
+            state["sent"] = False
+            state["flying"] = False
+            state["settling"] = False
+            return
+        self._continue_retreat(name, part_x, now)
+
+    def _continue_retreat(self, name, part_x, now):
+        """Re-send the outside retreat from the measured joints.
+
+        The last planned segment ended inside the band. A path that does not
+        leave the band, or a resend that does not move the nozzle, fails.
+        The 3 mm walk shortcut is not used here: it would report success
+        while the nozzle is still inside.
+        """
+        state = self._motion[name]
+        slot = self._slots[name]
+        joints = self._arm_tuple(slot)
+        target = self._segment_target(name)
+        previous = state.get("continue_x")
+        moved = None if previous is None or part_x is None else abs(float(part_x) - float(previous))
+        if joints is None or target is None or slot.gz is None or (moved is not None and moved < 0.001):
+            self._arm_fault = (name, "seam_lock_no_exit")
+            self._begin_stop("seam_lock_no_exit", checkpoint=False)
+            return
+        suffix = "a" if name == "base_a" else "b"
+        datum = self._current_readings(now)[f"datum_{suffix}"]
+        arm_target = path_in_arm(datum, [target])[0]
+        samples, _achieved = self._walk_line(joints, fk_nozzle(joints), arm_target)
+        world_end = arm_to_world(slot.gz[:3], fk_nozzle(samples[-1]), base_z=slot.gz[3])
+        if in_seam_band(world_end[0]):
+            self._arm_fault = (name, "seam_lock_no_exit")
+            self._begin_stop("seam_lock_no_exit", checkpoint=False)
+            return
+        state["retreats"][state["retreat_i"]] = samples
+        state["continue_x"] = part_x
+        state["sent"] = False
+        state["flying"] = False
+        state["settling"] = False
+        self._timeline.append({"kind": "retreat_continue", "arm": name, "t": now, "part_x": part_x})
+        self._publish_retreat(name, "retreat_continue", part_x)
+
+    def _replan_seed(self, name):
+        state = self._motion[name]
+        joints = self._arm_tuple(self._slots[name])
+        if joints is None:
+            self._arm_fault = (name, "segment_unreachable")
+            return
+        try:
+            state["seed"] = self._walk(joints, fk_nozzle(PRINT_SEED))
+        except RuntimeError:
+            self._arm_fault = (name, "segment_unreachable")
+
+    def _publish_retreat(self, name, kind, part_x):
+        shown = "none" if part_x is None else f"{float(part_x):.4f}"
+        self._publish_shared(f"{self._check} {kind} arm={name} part_x={shown}")
 
     def _segment_target(self, name):
         """World point this segment was planned to reach. Part frame is the map."""
@@ -828,27 +950,13 @@ class SharedPartCoordinator(FleetCoordinator):
             if state["inner_i"] >= len(state["inners"]):
                 state["mode"] = "retreat"
                 state["retreat_i"] = 0
+                state["retreat_t0"] = self._now()
             else:
                 state["extruding"] = True
             return
         if mode == "retreat":
-            state["retreat_i"] += 1
-            part_x = self._part_x(name)
-            finished = state["retreat_i"] >= len(state["retreats"])
-            outside = part_x is not None and not in_seam_band(part_x)
-            if outside and self._job.lock.holder == name:
-                if self._job.release_lock(name, part_x):
-                    state["mode"] = "seed"
-                    state["sent"] = False
-                    return
-            if finished:
-                if part_x is not None and self._job.lock.holder == name and self._job.release_lock(name, part_x):
-                    state["mode"] = "seed"
-                    return
-                if self._job.lock.holder != name:
-                    state["mode"] = "seed"
-                    return
-                self._arm_fault = (name, "seam_lock")
+            # Segment completion is not a band exit. The measured pose is.
+            self._retreat_after_action(name, self._now())
             return
         if mode == "seed":
             state["mode"] = "done"
@@ -1106,9 +1214,8 @@ class SharedPartCoordinator(FleetCoordinator):
         stopped = self._both_stopped_t if hasattr(self, "_both_stopped_t") else now
         if now - stopped > CHECKPOINT_WRITE_S:
             self._score_reason = self._score_reason or "checkpoint_late"
-        # The survivor is still inside the band. Releasing the lock here is
-        # left_in_band_without_lock. The holder stays with the stopped arm.
-        self._job.holder_at_stop = self._job.lock.holder
+        # A checkpoint is not a band exit. The holder stays with the stopped arm.
+        self._job.clear_lock_after_stop()
         try:
             self._job.evaluate(self._current_readings(now), now, truth_poses=self._truth_poses())
         except Exception:
@@ -1641,9 +1748,7 @@ class SharedPartCoordinator(FleetCoordinator):
         slot = self._slots[name]
         world = self._nozzle(slot)
         if world is not None and cell_id in self._job.deposits:
-            points = self._job.deposits[cell_id]
-            if not points or dist3(points[-1], world) > 0.0005:
-                points.append(world)
+            record_cell_endpoint(self._job.deposits[cell_id], world)
         self._job.mark_completed(cell_id)
         self._timeline.append({"kind": "cell_done", "id": cell_id, "t": self._now()})
 
