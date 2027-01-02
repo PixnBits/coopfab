@@ -238,7 +238,7 @@ def generate_launch_description():
         _nav("nav2_planner", "planner_server", "planner_server", []),
         _nav("nav2_behaviors", "behavior_server", "behavior_server", cmd_remap),
         _nav("nav2_bt_navigator", "bt_navigator", "bt_navigator", odom_remap),
-        _nav("nav2_lifecycle_manager", "lifecycle_manager", "lifecycle_manager_floor", []),
+        _nav("coopfab_twoarm_check", "lifecycle_bringup", "lifecycle_manager_floor", []),
     ]
 
     def _after_spawn(event, _context):

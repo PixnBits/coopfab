@@ -35,6 +35,32 @@ RMF_PROCESSES = (
 # as inactive for the rest of bring-up. Two seconds is the same freshness
 # bound as TF. The 180 s bring-up cap still fails a node that never activates.
 LIFECYCLE_POLL_S = 2.0
+# How long one change_state reply is awaited. The RMW can discard that
+# reply after the node has already transitioned. This is not a second
+# request and it is not the 180 s bring-up cap.
+LIFECYCLE_REPLY_S = 5.0
+
+# lifecycle_msgs/msg/Transition and State primary ids. Kept here so the
+# bring-up decision can be tested without rclpy.
+TRANSITION_CONFIGURE = 1
+TRANSITION_ACTIVATE = 3
+STATE_UNCONFIGURED = 1
+STATE_INACTIVE = 2
+STATE_ACTIVE = 3
+TRANSITION_EXPECTS = {
+    TRANSITION_CONFIGURE: STATE_INACTIVE,
+    TRANSITION_ACTIVATE: STATE_ACTIVE,
+}
+TRANSITION_LABEL = {
+    TRANSITION_CONFIGURE: "Configuring",
+    TRANSITION_ACTIVATE: "Activating",
+}
+_STATE_NAME = {
+    STATE_UNCONFIGURED: "unconfigured",
+    STATE_INACTIVE: "inactive",
+    STATE_ACTIVE: "active",
+    4: "finalized",
+}
 
 
 def lifecycle_poll_stale(sent_s, now_s, timeout_s=LIFECYCLE_POLL_S):
@@ -42,6 +68,46 @@ def lifecycle_poll_stale(sent_s, now_s, timeout_s=LIFECYCLE_POLL_S):
     if sent_s is None:
         return False
     return float(now_s) - float(sent_s) >= float(timeout_s)
+
+
+def bringup_order(node_names):
+    """Configure every node, then activate every node. Same order as Nav2."""
+    steps = []
+    for transition in (TRANSITION_CONFIGURE, TRANSITION_ACTIVATE):
+        expected = TRANSITION_EXPECTS[transition]
+        for name in node_names:
+            steps.append((name, transition, expected))
+    return steps
+
+
+def transition_decision(state_id, expected, reply_success, timed_out):
+    """Decide one requested transition. Never means "send it again".
+
+    ``done`` when get_state is already the expected state, including when
+    the change_state reply was discarded. ``wait`` while the reply or the
+    state is still unknown and the bring-up budget remains. ``lifecycle_transition``
+    when the service refused or the budget ended without the expected state.
+    """
+    if state_id is not None and int(state_id) == int(expected):
+        return "done"
+    if reply_success is False:
+        return "lifecycle_transition"
+    if timed_out:
+        return "lifecycle_transition"
+    return "wait"
+
+
+def lifecycle_transition_reason(node_name, transition, state_id):
+    """Named failure for a transition that did not reach its state."""
+    label = "configure" if int(transition) == TRANSITION_CONFIGURE else "activate"
+    if state_id is None:
+        state = "unknown"
+    else:
+        state = _STATE_NAME.get(int(state_id), str(int(state_id)))
+    return (
+        f"lifecycle_transition: {node_name} {label} did not reach the expected state "
+        f"(last {state})"
+    )
 
 
 def accept_fleet_command(mode, queued, text):

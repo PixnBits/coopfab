@@ -32,8 +32,10 @@ setup(
             "watchdog = coopfab_twoarm_check.watchdog:main",
             "fake_print_head = coopfab_twoarm_check.print_head:main",
             "retry_spawner = coopfab_twoarm_check.retry_spawner:main",
+            "lifecycle_bringup = coopfab_twoarm_check.lifecycle_bringup:main",
             "floor_coordinator = coopfab_twoarm_check.floor_node:main",
             "fleet_coordinator = coopfab_twoarm_check.fleet_node:main",
+            "shared_part_coordinator = coopfab_twoarm_check.shared_part_node:main",
         ],
     },
 )
